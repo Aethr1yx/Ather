@@ -45,7 +45,7 @@ Toggle:Set(true)
 | `OnDestroy` | none | Runs when the window is closed; stop your loops here |
 
 Methods: `AddTab(title or { Title, Icon })`, `SelectTab(tab)`, `Notify({ Title, Content, Duration })`,
-`SetVisible(bool)`, `Toggle()`, `SetAccent(color)`, `SetAcrylic(mode)`, `Destroy()`.
+`SetVisible(bool)`, `Toggle()`, `SetAccent(color)`, `SetAcrylic(mode)`, `OnClose(callback)`, `Destroy()`.
 
 ## Controls
 
@@ -65,6 +65,42 @@ Call these on `Tab:AddSection(title)`. All except labels take `Title`, `Descript
 Controls with a value return an object with `.Value`, `:Set(value)` and `:OnChanged(callback)`.
 Dropdowns also have `:SetOptions(list)`. `Default` does not run the callback. A keybind's
 `Callback` runs when the key is pressed, and `OnChanged` when it is rebound.
+
+## A menu for each game
+
+[`hub/`](hub) is a hub that gives every game its own modules and saved settings:
+
+| File | What it is |
+|---|---|
+| `hub/games/<universe id> <any name>.luau` | One game's tabs and modules |
+| `hub/default.luau` | Shown in games without a file. It displays the universe id |
+| `hub/shared.luau` | Added in every game, after the game's own tabs |
+| `hub/config.luau` | Title, toggle key and other window options |
+
+To add a game, join it, run the hub and note the universe id. Then make a file that starts with
+that number:
+
+```lua
+return function(Window, Game)
+	local Main = Window:AddTab("Main"):AddSection("Player")
+	Main:AddToggle({ Title = "My module", Flag = "MyModule", Callback = function(on) end })
+
+	Window:OnClose(function()
+		-- stop loops and undo changes
+	end)
+end
+```
+
+Run `node hub/build.mjs` to join everything into `dist/hub.luau`. That one file is the whole
+script: run it directly, or upload it to the key server.
+
+Controls with a `Flag` save by themselves to `Ather/games/<universe id>/settings.json`, so two
+games can use the same flag without clashing. Only the current game's module runs, but the file
+contains all of them. A file can start with a place id instead, and wins over the universe id.
+Running the hub again replaces the open menu.
+
+Without the `hub/` folder, call `Ather:LoadGame({ Games = { [id] = build }, Default = build,
+Shared = build })` yourself, with any `CreateWindow` options.
 
 ## Loading screen
 
@@ -138,7 +174,7 @@ Then manage it with that password (`$URL` is your worker's address):
 
 ```sh
 # Upload the real script
-curl -X PUT "$URL/admin/script" -H "Authorization: Bearer $ADMIN_TOKEN" --data-binary @main.luau
+curl -X PUT "$URL/admin/script" -H "Authorization: Bearer $ADMIN_TOKEN" --data-binary @dist/hub.luau
 # Make a key. Leave out days for one that never expires
 curl -X POST "$URL/admin/keys" -H "Authorization: Bearer $ADMIN_TOKEN" -d '{"days":30}'
 # Turn a key off, or free it from its device
@@ -164,6 +200,8 @@ Use long random keys. Short ones can be guessed from the hash.
 Give a control a `Flag` and it is saved. `Window:SaveConfig(name)` and `Window:LoadConfig(name)`
 use files and return `false` where there are no file functions. `Window:ExportConfig()` and
 `Window:ImportConfig(json)` use a string and work anywhere. Loading runs the callbacks.
+`Window:AutoSave(name)` loads that config and then saves every change to it. Call it after adding
+your controls.
 
 ## Acrylic modes
 

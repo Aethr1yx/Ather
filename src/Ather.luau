@@ -13,7 +13,7 @@ local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 
-local Ather = { Version = "0.3.0" }
+local Ather = { Version = "0.4.0" }
 
 local Theme = {
 	Accent = Color3.fromRGB(139, 92, 246),
@@ -156,6 +156,21 @@ local function textBox(props: { [string]: any }): any
 		merged[key] = value
 	end
 	return make("TextBox", merged, { corner(6), stroke(), padding(9, 0) })
+end
+
+-- Makes a folder and any missing ones above it. False without file functions.
+local function ensureFolder(path: string): boolean
+	if not (writefile and isfolder and makefolder) then
+		return false
+	end
+	local current = ""
+	for _, part in path:split("/") do
+		current = if current == "" then part else `{current}/{part}`
+		if not isfolder(current) then
+			makefolder(current)
+		end
+	end
+	return true
 end
 
 -- How far something of this size must shrink to fit on screen.
@@ -780,10 +795,7 @@ function Ather:KeySystem(options: { [string]: any }): (boolean, any)
 		return accepted == true, detail
 	end
 	local function remember(key: string)
-		if options.SaveKey ~= false and writefile and isfolder and makefolder then
-			if not isfolder(folder) then
-				makefolder(folder)
-			end
+		if options.SaveKey ~= false and ensureFolder(folder) then
 			writefile(path, key)
 		end
 	end
@@ -1017,6 +1029,7 @@ function Window:Destroy()
 	if self._destroyed then
 		return
 	end
+	self:_flushSave()
 	self:SetVisible(false)
 	self._destroyed = true
 	for _, connection in self._connections do
@@ -1029,7 +1042,14 @@ function Window:Destroy()
 		end
 	end
 	self._gui:Destroy()
-	fire(self._onDestroy)
+	for _, callback in self._closeListeners do
+		fire(callback)
+	end
+end
+
+-- Runs when the window is closed for good. Stop loops and undo changes here.
+function Window:OnClose(callback: () -> ())
+	table.insert(self._closeListeners, callback)
 end
 
 -- Ather:Notify in the window's accent colour. Closing the window clears these.
@@ -1172,11 +1192,8 @@ end
 -- Both return false where the environment has no file functions, such as Studio.
 function Window:SaveConfig(name: string): boolean
 	local path = self:_configPath(name)
-	if not (writefile and isfolder and makefolder) then
+	if not ensureFolder(self._folder) then
 		return false
-	end
-	if not isfolder(self._folder) then
-		makefolder(self._folder)
 	end
 	writefile(path, self:ExportConfig())
 	return true
@@ -1188,6 +1205,31 @@ function Window:LoadConfig(name: string): boolean
 		return false
 	end
 	return self:ImportConfig(readfile(path))
+end
+
+-- Loads the config with this name, then saves to it shortly after every change.
+-- Call it once every control has been added.
+function Window:AutoSave(name: string)
+	self:LoadConfig(name)
+	self._autoSave = name
+end
+
+function Window:_changed()
+	if not self._autoSave or self._savePending then
+		return
+	end
+	-- Waits a second, so dragging a slider writes one file and not hundreds.
+	self._savePending = true
+	task.delay(1, function()
+		self:_flushSave()
+	end)
+end
+
+function Window:_flushSave()
+	if self._savePending then
+		self._savePending = false
+		self:SaveConfig(self._autoSave)
+	end
 end
 
 ---------------------------------------------------------------------------
@@ -1312,12 +1354,16 @@ end
 -- Builds the object handed back to the script. `apply` cleans up and draws a new
 -- value and returns what was stored.
 function Section:_element(options: { [string]: any }, initial: any, apply: (any) -> any): any
+	local window = self._window
 	local element = { Flag = options.Flag, _listeners = {} } :: any
 	function element:Set(value)
 		self.Value = apply(value)
 		fire(options.Callback, self.Value)
 		for _, listener in self._listeners do
 			fire(listener, self.Value)
+		end
+		if options.Flag then
+			window:_changed()
 		end
 	end
 	function element:OnChanged(callback)
@@ -1856,7 +1902,7 @@ function Ather:CreateWindow(options: { [string]: any }?): any
 		_size = size,
 		_parent = settings.Parent,
 		_folder = settings.ConfigFolder or "Ather",
-		_onDestroy = settings.OnDestroy,
+		_closeListeners = { settings.OnDestroy },
 		_tabs = {},
 		_connections = {},
 		_accentListeners = {},
@@ -2014,6 +2060,61 @@ function Ather:CreateWindow(options: { [string]: any }?): any
 
 	window._gui.Parent = settings.Parent or resolveParent()
 	window:SetVisible(true)
+	return window
+end
+
+-- Opens one menu whose contents depend on the game being played. `Games` maps a
+-- universe id or place id to a function(Window, Game) that adds that game's tabs.
+-- Each game keeps its own saved settings. Yields until the menu is ready.
+function Ather:LoadGame(options: { [string]: any }): any
+	-- Running the script again replaces the menu instead of stacking a second one.
+	local shared: any = if getgenv then getgenv() else {}
+	if shared.AtherHub then
+		shared.AtherHub:Destroy()
+		shared.AtherHub = nil
+	end
+
+	local loader = self:CreateLoader(options)
+	while not loader.Game do
+		task.wait()
+	end
+	local current = loader.Game
+	local games = options.Games or {}
+	-- A place id wins, so one place inside a game can have its own module.
+	local module = games[current.PlaceId] or games[current.UniverseId]
+	current.Supported = module ~= nil
+	loader:Set(0.4, if module then `Loading {current.Name}` else "Loading the default menu")
+
+	local settings = table.clone(options)
+	settings.Subtitle = options.Subtitle or current.Name
+	settings.ConfigFolder = `{options.ConfigFolder or "Ather"}/games/{current.UniverseId}`
+	local window = self:CreateWindow(settings)
+	window:SetVisible(false)
+	shared.AtherHub = window
+
+	-- One broken module shouldn't take the rest of the menu down with it.
+	local failed = false
+	for _, build in { module or options.Default or false, options.Shared or false } do
+		if build then
+			local ok, problem = pcall(build, window, current)
+			if not ok then
+				failed = true
+				warn(`[Ather] A module for {current.Name} failed: {problem}`)
+			end
+		end
+	end
+	if failed then
+		-- Saving now would drop the settings of whatever didn't load.
+		window:LoadConfig("settings")
+	else
+		window:AutoSave("settings")
+	end
+
+	loader:Finish()
+	window:SetVisible(true)
+	if failed then
+		window:Notify({ Type = "Error", Title = "Part of the menu didn't load", Content = "The console has the details." })
+	end
 	return window
 end
 
