@@ -13,7 +13,7 @@ local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 
-local Ather = { Version = "0.5.0" }
+local Ather = { Version = "0.6.0" }
 
 local Theme = {
 	Accent = Color3.fromRGB(139, 92, 246),
@@ -111,8 +111,10 @@ local function label(props: { [string]: any }): any
 	return make("TextLabel", merged)
 end
 
-local function tween(object: Instance, info: TweenInfo, goal: { [string]: any })
-	TweenService:Create(object, info, goal):Play()
+local function tween(object: Instance, info: TweenInfo, goal: { [string]: any }): Tween
+	local running = TweenService:Create(object, info, goal)
+	running:Play()
+	return running
 end
 
 -- User callbacks run in their own thread, so an error in one never breaks the UI.
@@ -329,7 +331,11 @@ end
 -- It unfolds from its middle when opened and folds away when closed. The content
 -- keeps its full size the whole time and is only uncovered, so nothing reflows.
 local function createSurface(name: string, size: Vector2, getAcrylic: () -> string, children: { Instance }): any
-	local full, folded = UDim2.fromOffset(size.X, size.Y), UDim2.fromOffset(size.X * 0.7, 0)
+	local full, folded = UDim2.new(), UDim2.new()
+	local function measure()
+		full, folded = UDim2.fromOffset(size.X, size.Y), UDim2.fromOffset(size.X * 0.7, 0)
+	end
+	measure()
 	local outline = stroke(1)
 	local shadow = make("UIShadow", {
 		Color = Color3.new(0, 0, 0),
@@ -382,13 +388,28 @@ local function createSurface(name: string, size: Vector2, getAcrylic: () -> stri
 	local surface = { Root = root, Content = content } :: any
 	local isOpen = false
 	local removeAcrylic: (() -> ())? = nil
+	local folding: Tween? = nil
 	local function animate(info: TweenInfo)
-		tween(root, info, { Size = if isOpen then full else folded })
+		folding = tween(root, info, { Size = if isOpen then full else folded })
 		tween(outline, info, { Transparency = if isOpen then 0.82 else 1 })
 		tween(shadow, info, { Transparency = if isOpen then 0.45 else 1 })
 	end
 	function surface:Refresh()
 		scale.Scale = fitScale(size)
+	end
+	function surface:Resize(newSize: Vector2)
+		size = newSize
+		measure()
+		content.Size = full
+		-- An animation still running would end at the old size.
+		if folding then
+			folding:Cancel()
+		end
+		root.Size = if isOpen then full else folded
+		self:Refresh()
+	end
+	function surface:GetSize(): (Vector2, number)
+		return size, scale.Scale
 	end
 	function surface:RefreshAcrylic()
 		if removeAcrylic then
@@ -1062,6 +1083,85 @@ end
 
 function Window:Toggle()
 	self:SetVisible(not self.Visible)
+end
+
+-- Keeps the size between the window's minimum and the edges of the screen.
+function Window:SetSize(size: Vector2)
+	local camera = workspace.CurrentCamera
+	local most = if camera then camera.ViewportSize - Vector2.new(24, 24) else size
+	self._surface:Resize(Vector2.new(
+		math.round(math.max(math.min(size.X, most.X), self._minSize.X)),
+		math.round(math.max(math.min(size.Y, most.Y), self._minSize.Y))
+	))
+end
+
+-- The grip in the bottom right corner.
+function Window:_addGrip()
+	local grip = make("TextButton", {
+		Name = "Resize",
+		Text = "",
+		BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(1, 1),
+		Position = UDim2.fromScale(1, 1),
+		Size = UDim2.fromOffset(22, 22),
+		ZIndex = 5,
+		Parent = self._surface.Content,
+	})
+	local lines = {}
+	for index, length in { 11, 5 } do
+		lines[index] = make("Frame", {
+			BackgroundColor3 = Theme.SubText,
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.new(1, -7 - length / 2, 1, -7 - length / 2),
+			Size = UDim2.fromOffset(length, 2),
+			Rotation = -45,
+			Parent = grip,
+		}, { corner(1) })
+	end
+	local hovering, dragging = false, false
+	local function draw()
+		for _, line in lines do
+			tween(line, FAST, { BackgroundColor3 = if hovering or dragging then self.Accent else Theme.SubText })
+		end
+	end
+	self:_connect(grip.MouseEnter, function()
+		hovering = true
+		draw()
+	end)
+	self:_connect(grip.MouseLeave, function()
+		hovering = false
+		draw()
+	end)
+
+	local from, startSize, startScale, startPosition = Vector3.zero, Vector2.zero, 1, UDim2.new()
+	self:_bindDrag(grip, function(position)
+		local delta = Vector2.new(position.X - from.X, position.Y - from.Y)
+		self:SetSize(startSize + delta / startScale)
+		-- The window is placed by its middle, so half the growth keeps the top left still.
+		local size, scale = self._surface:GetSize()
+		local shift = (size * scale - startSize * startScale) / 2
+		self._root.Position = startPosition + UDim2.fromOffset(shift.X, shift.Y)
+	end, function(position)
+		dragging = true
+		draw()
+		from, startPosition = position, self._root.Position
+		startSize, startScale = self._surface:GetSize()
+	end, function()
+		dragging = false
+		draw()
+		self:_changed()
+	end)
+
+	-- Saved with the controls, so the menu comes back at the size it was left.
+	self.Flags.WindowSize = {
+		_encode = function()
+			local size = self._surface:GetSize()
+			return { size.X, size.Y }
+		end,
+		_decode = function(_, raw)
+			self:SetSize(Vector2.new(raw[1], raw[2]))
+		end,
+	}
 end
 
 function Window:SetAcrylic(mode: string)
@@ -1981,6 +2081,7 @@ function Ather:CreateWindow(options: { [string]: any }?): any
 		ToggleKey = settings.ToggleKey or Enum.KeyCode.RightShift,
 		Visible = false,
 		Flags = {},
+		_minSize = (settings.MinSize or Vector2.new(480, 300)):Min(size),
 		_parent = settings.Parent,
 		_folder = settings.ConfigFolder or "Ather",
 		_closeListeners = { settings.OnDestroy },
@@ -2083,6 +2184,9 @@ function Ather:CreateWindow(options: { [string]: any }?): any
 	})
 	window._root = window._surface.Root
 	window._root.Parent = window._gui
+	if settings.Resizable ~= false then
+		window:_addGrip()
+	end
 
 	-- Phones have no toggle key, so they get a small button while the window is hidden.
 	if UserInputService.TouchEnabled then

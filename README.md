@@ -36,7 +36,9 @@ Toggle:Set(true)
 | Option | Default | |
 |---|---|---|
 | `Title`, `Subtitle` | `"Ather"`, none | |
-| `Size` | `Vector2.new(620, 420)` | Shrinks to fit small screens |
+| `Size` | `Vector2.new(620, 420)` | Starting size. Shrinks to fit small screens |
+| `Resizable` | `true` | Drag the bottom right corner. The size is saved with the config, as `WindowSize` |
+| `MinSize` | `Vector2.new(480, 300)` | Smallest it can be dragged to |
 | `ToggleKey` | `RightShift` | Shows and hides the window. Touch devices get a button |
 | `Accent` | purple | Set by your script. The menu gives players no way to change it |
 | `Acrylic` | `"Glass"` | See below |
@@ -46,7 +48,7 @@ Toggle:Set(true)
 | `OnDestroy` | none | Runs when the window is closed; stop your loops here |
 
 Methods: `AddTab(title or { Title, Icon })`, `SelectTab(tab)`, `Notify({ Title, Content, Duration })`,
-`SetVisible(bool)`, `Toggle()`, `SetAccent(color)`, `SetAcrylic(mode)`, `OnClose(callback)`, `Destroy()`.
+`SetVisible(bool)`, `Toggle()`, `SetSize(size)`, `SetAccent(color)`, `SetAcrylic(mode)`, `OnClose(callback)`, `Destroy()`.
 
 ## Controls
 
