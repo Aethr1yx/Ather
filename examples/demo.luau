@@ -3,11 +3,14 @@
 -- ModuleScript called "Ather" and run this from a LocalScript.
 local Ather = require(game:GetService("ReplicatedStorage"):WaitForChild("Ather"))
 
+local Loader = Ather:CreateLoader({ Title = "Ather", Status = "Building the menu" })
+
 local Window = Ather:CreateWindow({
 	Title = "Ather",
 	Subtitle = "Demo",
 	ToggleKey = Enum.KeyCode.RightShift,
 })
+Window:SetVisible(false)
 
 local Main = Window:AddTab("Main")
 local Settings = Window:AddTab("Settings")
@@ -75,13 +78,27 @@ Config:AddButton({
 	Title = "Save",
 	Callback = function()
 		local saved = Window:SaveConfig(Name.Value)
-		Window:Notify({ Title = if saved then "Config saved" else "Saving files isn't available here" })
+		Window:Notify({
+			Type = if saved then "Success" else "Error",
+			Title = if saved then "Config saved" else "Saving files isn't available here",
+		})
 	end,
 })
 Config:AddButton({
 	Title = "Load",
 	Callback = function()
 		local loaded = Window:LoadConfig(Name.Value)
-		Window:Notify({ Title = if loaded then "Config loaded" else "No config with that name" })
+		Window:Notify({
+			Type = if loaded then "Success" else "Warning",
+			Title = if loaded then "Config loaded" else "No config with that name",
+		})
 	end,
+})
+
+Loader:Finish()
+Window:SetVisible(true)
+Window:Notify({
+	Title = "Welcome",
+	Content = `Loaded for {if Loader.Game then Loader.Game.Name else "this game"}. RightShift hides the menu.`,
+	Buttons = { { Title = "Got it" } },
 })

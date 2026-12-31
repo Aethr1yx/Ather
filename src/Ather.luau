@@ -7,11 +7,13 @@
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local Lighting = game:GetService("Lighting")
+local MarketplaceService = game:GetService("MarketplaceService")
+local RbxAnalyticsService = game:GetService("RbxAnalyticsService")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 
-local Ather = { Version = "0.1.0" }
+local Ather = { Version = "0.2.0" }
 
 local Theme = {
 	Accent = Color3.fromRGB(122, 162, 255),
@@ -25,6 +27,9 @@ local Theme = {
 	Text = Color3.fromRGB(240, 242, 247),
 	SubText = Color3.fromRGB(168, 173, 186),
 	Popup = Color3.fromRGB(16, 17, 22),
+	Success = Color3.fromRGB(94, 214, 146),
+	Warning = Color3.fromRGB(245, 190, 88),
+	Error = Color3.fromRGB(245, 108, 108),
 	Corner = 14,
 }
 Ather.Theme = Theme
@@ -133,6 +138,34 @@ local function resolveParent(): Instance
 		return gethui()
 	end
 	return Players.LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function textBox(props: { [string]: any }): any
+	local merged: { [string]: any } = {
+		BackgroundColor3 = Color3.new(0, 0, 0),
+		BackgroundTransparency = 0.72,
+		Font = FONT,
+		TextSize = 14,
+		TextColor3 = Theme.Text,
+		PlaceholderColor3 = Theme.SubText,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ClearTextOnFocus = false,
+		ClipsDescendants = true,
+	}
+	for key, value in props do
+		merged[key] = value
+	end
+	return make("TextBox", merged, { corner(6), stroke(), padding(9, 0) })
+end
+
+-- How far something of this size must shrink to fit on screen.
+local function fitScale(size: Vector2): number
+	local camera = workspace.CurrentCamera
+	if not camera then
+		return 1
+	end
+	local viewport = camera.ViewportSize
+	return math.clamp(math.min((viewport.X - 24) / size.X, (viewport.Y - 24) / size.Y), 0.4, 1)
 end
 
 ---------------------------------------------------------------------------
@@ -275,6 +308,619 @@ local function createAcrylic(target: GuiObject, mode: string): () -> ()
 	return function() end
 end
 
+-- The clear dark sheet that the window, loader and key prompt are all made of.
+local function createSurface(props: { [string]: any }, children: { Instance }): any
+	local merged: { [string]: any } = {
+		BackgroundColor3 = Theme.Tint,
+		BackgroundTransparency = Theme.TintTransparency,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Active = true,
+	}
+	for key, value in props do
+		merged[key] = value
+	end
+	local root = make("Frame", merged, {
+		corner(Theme.Corner),
+		stroke(0.82),
+		make("UIShadow", {
+			Color = Color3.new(0, 0, 0),
+			Transparency = 0.45,
+			BlurRadius = UDim.new(0, 36),
+			Offset = UDim2.fromOffset(0, 12),
+			-- Otherwise the shadow would darken the clear body too.
+			ShowBehindParent = false,
+		}),
+		-- Light falling across the top-left of the glass.
+		make("Frame", {
+			Name = "Sheen",
+			BackgroundColor3 = Color3.new(1, 1, 1),
+			Size = UDim2.fromScale(1, 1),
+		}, {
+			corner(Theme.Corner),
+			make("UIGradient", { Rotation = 55, Transparency = NumberSequence.new(0.9, 1) }),
+		}),
+	})
+	for _, child in children do
+		child.Parent = root
+	end
+	return root
+end
+
+local function createGui(name: string, order: number): any
+	return make("ScreenGui", {
+		Name = name,
+		IgnoreGuiInset = true,
+		ResetOnSpawn = false,
+		DisplayOrder = order,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	})
+end
+
+-- A centred glass panel for the loader and key prompt, and a function to remove it.
+local function createPanel(name: string, size: Vector2, options: { [string]: any }, children: { Instance }): () -> ()
+	local gui = createGui(name, 110)
+	local scale = make("UIScale", { Scale = fitScale(size) * 0.96 })
+	local root = createSurface({ Name = "Panel", Size = UDim2.fromOffset(size.X, size.Y), Parent = gui }, children)
+	scale.Parent = root
+	gui.Parent = options.Parent or resolveParent()
+	tween(scale, SMOOTH, { Scale = fitScale(size) })
+	local removeAcrylic = createAcrylic(root, options.Acrylic or "Glass")
+	return function()
+		removeAcrylic()
+		gui:Destroy()
+	end
+end
+
+---------------------------------------------------------------------------
+-- Notifications
+---------------------------------------------------------------------------
+
+local MAX_NOTICES = 5
+local notificationGui: any = nil
+local notices: { any } = {}
+
+local function notificationHolder(parent: Instance?): any
+	if not notificationGui or not notificationGui.Parent then
+		notificationGui = createGui("AtherNotifications", 120)
+		make("Frame", {
+			Name = "Stack",
+			BackgroundTransparency = 1,
+			AnchorPoint = Vector2.new(1, 1),
+			Position = UDim2.new(1, -20, 1, -20),
+			Size = UDim2.new(0, 290, 1, -40),
+			Parent = notificationGui,
+		}, {
+			make("UIListLayout", {
+				Padding = UDim.new(0, 8),
+				SortOrder = Enum.SortOrder.LayoutOrder,
+				VerticalAlignment = Enum.VerticalAlignment.Bottom,
+			}),
+		})
+		notificationGui.Parent = parent or resolveParent()
+	end
+	return notificationGui.Stack
+end
+
+local noticeCount = 0
+
+-- Works with or without a window. Returns an object with :Set and :Close.
+function Ather:Notify(options: { [string]: any }): any
+	local kind = options.Type or "Info"
+	assert(kind == "Info" or kind == "Success" or kind == "Warning" or kind == "Error", "Unknown notification Type")
+	local color = if kind == "Info" then options.Accent or Theme.Accent else (Theme :: any)[kind]
+	local duration = options.Duration or 5
+	noticeCount += 1
+
+	local title = label({
+		Name = "Title",
+		Text = options.Title or kind,
+		Font = FONT_BOLD,
+		TextSize = 15,
+		Position = UDim2.fromOffset(16, 0),
+		Size = UDim2.new(1, -16, 1, 0),
+	})
+	local content = label({
+		Name = "Content",
+		Text = options.Content or "",
+		TextColor3 = Theme.SubText,
+		TextTruncate = Enum.TextTruncate.None,
+		TextWrapped = true,
+		Size = UDim2.fromScale(1, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		LayoutOrder = 2,
+		Visible = options.Content ~= nil,
+	})
+	local card = make("TextButton", {
+		Name = "Card",
+		Text = "",
+		BackgroundColor3 = Theme.Popup,
+		BackgroundTransparency = 0.12,
+		Position = UDim2.fromOffset(330, 0),
+		Size = UDim2.fromScale(1, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+	}, {
+		corner(10),
+		stroke(),
+		padding(14, 12),
+		list(5),
+		make("Frame", {
+			Name = "Heading",
+			BackgroundTransparency = 1,
+			Size = UDim2.new(1, 0, 0, 18),
+			LayoutOrder = 1,
+		}, {
+			make("Frame", {
+				Name = "Dot",
+				BackgroundColor3 = color,
+				AnchorPoint = Vector2.new(0, 0.5),
+				Position = UDim2.fromScale(0, 0.5),
+				Size = UDim2.fromOffset(8, 8),
+			}, { corner(4) }),
+			title,
+		}),
+		content,
+	})
+	-- The list positions the slot, which leaves the card inside it free to slide.
+	local slot = make("Frame", {
+		Name = "Notification",
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		LayoutOrder = noticeCount,
+		Parent = notificationHolder(options.Parent),
+	}, { card })
+
+	local notice = { _owner = options._owner, _open = true } :: any
+	function notice:Close()
+		if not self._open then
+			return
+		end
+		self._open = false
+		table.remove(notices, table.find(notices, self))
+		tween(card, SMOOTH, { Position = UDim2.fromOffset(330, 0) })
+		task.delay(SMOOTH.Time, function()
+			slot:Destroy()
+			if #notices == 0 and notificationGui and #notificationGui.Stack:GetChildren() == 1 then
+				notificationGui:Destroy()
+				notificationGui = nil
+			end
+		end)
+	end
+	function notice:Set(changes: { [string]: any })
+		if not self._open then
+			return
+		end
+		title.Text = changes.Title or title.Text
+		if changes.Content then
+			content.Text = changes.Content
+			content.Visible = true
+		end
+	end
+	card.Activated:Connect(function()
+		notice:Close()
+	end)
+
+	if options.Buttons and #options.Buttons > 0 then
+		local count = #options.Buttons
+		local row = make("Frame", {
+			Name = "Buttons",
+			BackgroundTransparency = 1,
+			Size = UDim2.new(1, 0, 0, 30),
+			LayoutOrder = 3,
+			Parent = card,
+		})
+		for index, choice in options.Buttons do
+			local button = make("TextButton", {
+				Name = choice.Title,
+				Text = choice.Title,
+				Font = FONT_MEDIUM,
+				TextSize = 14,
+				TextColor3 = Theme.Text,
+				BackgroundColor3 = if index == 1 then color else Theme.Surface,
+				BackgroundTransparency = if index == 1 then 0.65 else 0.9,
+				Position = UDim2.new((index - 1) / count, if index > 1 then 3 else 0, 0, 2),
+				Size = UDim2.new(1 / count, if count > 1 then -3 else 0, 1, -2),
+				Parent = row,
+			}, { corner(6) })
+			button.Activated:Connect(function()
+				notice:Close()
+				fire(choice.Callback)
+			end)
+		end
+	end
+	if duration > 0 then
+		local bar = make("Frame", {
+			Name = "Timer",
+			BackgroundColor3 = color,
+			BackgroundTransparency = 0.3,
+			Size = UDim2.new(1, 0, 0, 2),
+			LayoutOrder = 4,
+			Parent = card,
+		}, { corner(1) })
+		tween(bar, TweenInfo.new(duration, Enum.EasingStyle.Linear), { Size = UDim2.fromOffset(0, 2) })
+		task.delay(duration, function()
+			notice:Close()
+		end)
+	end
+
+	table.insert(notices, notice)
+	if #notices > MAX_NOTICES then
+		notices[1]:Close()
+	end
+	tween(card, SMOOTH, { Position = UDim2.new() })
+	return notice
+end
+
+---------------------------------------------------------------------------
+-- Game detection and loading screen
+---------------------------------------------------------------------------
+
+-- Looks the game up by its place id. Yields while Roblox answers.
+function Ather:GetGame(): any
+	local ok, info = pcall(function()
+		return MarketplaceService:GetProductInfoAsync(game.PlaceId, Enum.InfoType.Asset)
+	end)
+	return {
+		PlaceId = game.PlaceId,
+		-- The same for every place in one game, so use it to pick a script per game.
+		UniverseId = game.GameId,
+		Name = if ok and info and info.Name then info.Name else "Unknown game",
+		Thumbnail = `rbxthumb://type=GameThumbnail&id={game.PlaceId}&w=768&h=432`,
+		Icon = `rbxthumb://type=GameIcon&id={game.GameId}&w=150&h=150`,
+	}
+end
+
+function Ather:CreateLoader(options: { [string]: any }?): any
+	local settings: { [string]: any } = options or {}
+	local started = os.clock()
+	local name = label({
+		Name = "GameName",
+		Text = "Finding your game",
+		Font = FONT_BOLD,
+		TextSize = 20,
+		Position = UDim2.fromOffset(16, 254),
+		Size = UDim2.new(1, -32, 0, 24),
+		ZIndex = 2,
+	})
+	local status = label({
+		Name = "Status",
+		Text = settings.Status or "Loading",
+		TextColor3 = Theme.SubText,
+		Position = UDim2.fromOffset(16, 279),
+		Size = UDim2.new(1, -150, 0, 18),
+		ZIndex = 2,
+	})
+	local brand = label({
+		Name = "Brand",
+		Text = settings.Title or "Ather",
+		Font = FONT_MEDIUM,
+		TextColor3 = Theme.SubText,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -16, 0, 279),
+		Size = UDim2.fromOffset(110, 18),
+		ZIndex = 2,
+	})
+	-- Shows as an empty tile until the picture arrives, or if the game has none.
+	local picture = make("ImageLabel", {
+		Name = "Thumbnail",
+		Image = "",
+		BackgroundColor3 = Theme.Surface,
+		BackgroundTransparency = 0.94,
+		ScaleType = Enum.ScaleType.Crop,
+		Position = UDim2.fromOffset(12, 12),
+		Size = UDim2.new(1, -24, 0, 230),
+		ZIndex = 2,
+	}, { corner(9), stroke() })
+	local fill = make("Frame", {
+		Name = "Fill",
+		BackgroundColor3 = settings.Accent or Theme.Accent,
+		Size = UDim2.fromScale(0, 1),
+	}, { corner(2) })
+	local track = make("Frame", {
+		Name = "Track",
+		BackgroundColor3 = Theme.Surface,
+		BackgroundTransparency = 0.86,
+		Position = UDim2.fromOffset(16, 309),
+		Size = UDim2.new(1, -32, 0, 4),
+		ZIndex = 2,
+	}, { corner(2), fill })
+	local remove = createPanel("AtherLoader", Vector2.new(434, 330), settings, { name, status, brand, picture, track })
+
+	local loader = { _open = true } :: any
+	-- progress is 0 to 1. Leave either argument out to keep what is showing.
+	function loader:Set(progress: number?, text: string?)
+		if not self._open then
+			return
+		end
+		if progress then
+			tween(fill, SMOOTH, { Size = UDim2.fromScale(math.clamp(progress, 0, 1), 1) })
+		end
+		status.Text = text or status.Text
+	end
+	-- Yields until the screen has been up for MinTime, so it never just flashes.
+	function loader:Finish()
+		if not self._open then
+			return
+		end
+		self:Set(1)
+		task.wait(math.max((settings.MinTime or 1.5) - (os.clock() - started), SMOOTH.Time))
+		self:Close()
+	end
+	function loader:Close()
+		if self._open then
+			self._open = false
+			remove()
+		end
+	end
+	task.spawn(function()
+		local found = Ather:GetGame()
+		loader.Game = found
+		if loader._open then
+			name.Text = found.Name
+			picture.Image = found.Thumbnail
+		end
+	end)
+	return loader
+end
+
+---------------------------------------------------------------------------
+-- Key system
+---------------------------------------------------------------------------
+
+local SHA_K = {
+	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+	0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+	0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+	0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+	0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+}
+
+local function sha256(message: string): string
+	local length = #message
+	local total = math.ceil((length + 9) / 64) * 64
+	local data = buffer.create(total)
+	buffer.writestring(data, 0, message)
+	buffer.writeu8(data, length, 0x80)
+	buffer.writeu32(data, total - 4, bit32.byteswap(length * 8))
+	local h = {
+		0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+	}
+	local w = table.create(64, 0)
+	local rotate, xor, band = bit32.rrotate, bit32.bxor, bit32.band
+	for offset = 0, total - 1, 64 do
+		for i = 1, 16 do
+			w[i] = bit32.byteswap(buffer.readu32(data, offset + (i - 1) * 4))
+		end
+		for i = 17, 64 do
+			local x, y = w[i - 15], w[i - 2]
+			local s0 = xor(rotate(x, 7), rotate(x, 18), bit32.rshift(x, 3))
+			local s1 = xor(rotate(y, 17), rotate(y, 19), bit32.rshift(y, 10))
+			w[i] = (w[i - 16] + s0 + w[i - 7] + s1) % 2 ^ 32
+		end
+		local a, b, c, d, e, f, g, k = table.unpack(h)
+		for i = 1, 64 do
+			local s1 = xor(rotate(e, 6), rotate(e, 11), rotate(e, 25))
+			local t1 = k + s1 + xor(band(e, f), band(bit32.bnot(e), g)) + SHA_K[i] + w[i]
+			local s0 = xor(rotate(a, 2), rotate(a, 13), rotate(a, 22))
+			local t2 = s0 + xor(band(a, b), band(a, c), band(b, c))
+			k, g, f, e, d, c, b, a = g, f, e, (d + t1) % 2 ^ 32, c, b, a, (t1 + t2) % 2 ^ 32
+		end
+		for i, value in { a, b, c, d, e, f, g, k } do
+			h[i] = (h[i] + value) % 2 ^ 32
+		end
+	end
+	return string.format(string.rep("%08x", 8), table.unpack(h))
+end
+
+-- Turns a key into the text to put in `Hashes`, so the key itself never ships.
+-- The repeats make guessing slower, but only a long random key is safe.
+function Ather.HashKey(key: string, salt: string): string
+	local digest = sha256(salt .. ":" .. key)
+	for _ = 1, 500 do
+		digest = sha256(digest .. salt)
+	end
+	return digest
+end
+
+-- Hashed, so the server never receives the raw id.
+local function deviceId(): string
+	local ok, id = pcall(function()
+		return if gethwid then gethwid() else RbxAnalyticsService:GetClientId()
+	end)
+	return sha256("ather-device:" .. (if ok and id then tostring(id) else tostring(Players.LocalPlayer.UserId)))
+end
+
+-- Returns a function that takes a key and gives back success, then either the
+-- script the server sent or a message for the player.
+local function createKeyCheck(options: { [string]: any }): (string) -> (boolean, any)
+	if options.Endpoint then
+		return function(key)
+			if not request then
+				return false, "This environment can't reach the key server"
+			end
+			local response = request({
+				Url = options.Endpoint,
+				Method = "POST",
+				Headers = { ["Content-Type"] = "application/json" },
+				Body = HttpService:JSONEncode({ key = key, device = deviceId() }),
+			})
+			local reply = HttpService:JSONDecode(response.Body)
+			if response.StatusCode == 200 and type(reply.script) == "string" then
+				return true, reply.script
+			end
+			return false, reply.message
+		end
+	elseif options.Verify then
+		return options.Verify
+	end
+	assert(options.Hashes and options.Salt, "KeySystem needs Endpoint, Verify, or Hashes with a Salt")
+	return function(key)
+		return table.find(options.Hashes, Ather.HashKey(key, options.Salt)) ~= nil, nil
+	end
+end
+
+-- Yields until the player enters a working key or closes the prompt. Returns
+-- true and whatever the check gave back, or false.
+function Ather:KeySystem(options: { [string]: any }): (boolean, any)
+	local check = createKeyCheck(options)
+	local folder = options.ConfigFolder or "Ather"
+	local path = `{folder}/key.txt`
+
+	local function try(key: string): (boolean, any)
+		local ran, accepted, detail = pcall(check, key)
+		if not ran then
+			warn(`[Ather] Key check failed: {accepted}`)
+			return false, "Couldn't check the key. Try again."
+		end
+		return accepted == true, detail
+	end
+	local function remember(key: string)
+		if options.SaveKey ~= false and writefile and isfolder and makefolder then
+			if not isfolder(folder) then
+				makefolder(folder)
+			end
+			writefile(path, key)
+		end
+	end
+
+	if options.SaveKey ~= false and readfile and isfile and isfile(path) then
+		local accepted, detail = try(readfile(path))
+		if accepted then
+			return true, detail
+		end
+	end
+
+	local accent = options.Accent or Theme.Accent
+	local box = textBox({
+		Name = "Key",
+		Text = "",
+		PlaceholderText = "Paste your key",
+		Position = UDim2.fromOffset(20, 96),
+		Size = UDim2.new(1, -40, 0, 36),
+		ZIndex = 2,
+	})
+	local status = label({
+		Name = "Status",
+		Text = "",
+		TextSize = 13,
+		TextColor3 = Theme.SubText,
+		Position = UDim2.fromOffset(20, 138),
+		Size = UDim2.new(1, -40, 0, 18),
+		ZIndex = 2,
+	})
+	local function panelButton(name: string, color: Color3, transparency: number, position: UDim2, size: UDim2): any
+		return make("TextButton", {
+			Name = name,
+			Text = name,
+			Font = FONT_BOLD,
+			TextSize = 15,
+			TextColor3 = Theme.Text,
+			BackgroundColor3 = color,
+			BackgroundTransparency = transparency,
+			Position = position,
+			Size = size,
+			ZIndex = 2,
+		}, { corner(8), stroke() })
+	end
+	local half = UDim2.new(0.5, -25, 0, 38)
+	local submit = panelButton(
+		"Continue",
+		accent,
+		0.45,
+		if options.Link then UDim2.new(0.5, 5, 0, 166) else UDim2.fromOffset(20, 166),
+		if options.Link then half else UDim2.new(1, -40, 0, 38)
+	)
+	local close = panelButton("Close", Theme.Surface, 1, UDim2.new(1, -76, 0, 16), UDim2.fromOffset(60, 28))
+	close.TextSize = 13
+	close.TextColor3 = Theme.SubText
+	local children = {
+		label({
+			Name = "Title",
+			Text = options.Title or "Enter your key",
+			Font = FONT_BOLD,
+			TextSize = 19,
+			Position = UDim2.fromOffset(20, 18),
+			Size = UDim2.new(1, -110, 0, 24),
+			ZIndex = 2,
+		}),
+		label({
+			Name = "Note",
+			Text = options.Note or "You need a key to use this script.",
+			TextColor3 = Theme.SubText,
+			TextWrapped = true,
+			TextYAlignment = Enum.TextYAlignment.Top,
+			Position = UDim2.fromOffset(20, 48),
+			Size = UDim2.new(1, -40, 0, 38),
+			ZIndex = 2,
+		}),
+		box,
+		status,
+		submit,
+		close,
+	}
+	if options.Link then
+		local link = panelButton("Get key", Theme.Surface, 0.9, UDim2.fromOffset(20, 166), half)
+		link.Activated:Connect(function()
+			status.TextColor3 = Theme.SubText
+			if setclipboard then
+				setclipboard(options.Link)
+				status.Text = "Link copied. Open it in your browser."
+			else
+				status.Text = options.Link
+			end
+		end)
+		table.insert(children, link)
+	end
+	local remove = createPanel("AtherKey", Vector2.new(400, 224), options, children)
+
+	local waiting = coroutine.running()
+	local done, busy = false, false
+	local function finish(accepted: boolean, detail: any)
+		if not done then
+			done = true
+			remove()
+			-- Deferred, because this can run before the yield below.
+			task.defer(waiting, accepted, detail)
+		end
+	end
+	local function attempt()
+		local key = box.Text:match("^%s*(.-)%s*$")
+		if busy or key == "" then
+			return
+		end
+		busy = true
+		status.TextColor3 = Theme.SubText
+		status.Text = "Checking your key"
+		local accepted, detail = try(key)
+		busy = false
+		if done then
+			return
+		end
+		if accepted then
+			remember(key)
+			finish(true, detail)
+		else
+			status.TextColor3 = Theme.Error
+			status.Text = if type(detail) == "string" then detail else "That key isn't valid"
+		end
+	end
+	submit.Activated:Connect(attempt)
+	box.FocusLost:Connect(function(enterPressed)
+		if enterPressed then
+			attempt()
+		end
+	end)
+	close.Activated:Connect(function()
+		finish(false)
+	end)
+	return coroutine.yield()
+end
+
 ---------------------------------------------------------------------------
 -- Window
 ---------------------------------------------------------------------------
@@ -327,15 +973,6 @@ function Window:_bindDrag(button: GuiObject, onMove: (Vector3) -> (), onStart: (
 	end)
 end
 
-function Window:_fitScale(): number
-	local camera = workspace.CurrentCamera
-	if not camera then
-		return 1
-	end
-	local viewport = camera.ViewportSize
-	return math.clamp(math.min((viewport.X - 24) / self._size.X, (viewport.Y - 24) / self._size.Y), 0.4, 1)
-end
-
 function Window:SetVisible(visible: boolean)
 	if self._destroyed or visible == self.Visible then
 		return
@@ -346,7 +983,7 @@ function Window:SetVisible(visible: boolean)
 		self._reopen.Visible = not visible
 	end
 	if visible then
-		local fit = self:_fitScale()
+		local fit = fitScale(self._size)
 		self._scale.Scale = fit * 0.96
 		tween(self._scale, SMOOTH, { Scale = fit })
 		self._removeAcrylic = createAcrylic(self._root, self.Acrylic)
@@ -386,49 +1023,23 @@ function Window:Destroy()
 		connection:Disconnect()
 	end
 	table.clear(self._connections)
+	for _, notice in table.clone(notices) do
+		if notice._owner == self then
+			notice:Close()
+		end
+	end
 	self._gui:Destroy()
 	fire(self._onDestroy)
 end
 
-function Window:Notify(options: { [string]: any })
-	if self._destroyed then
-		return
-	end
-	local card = make("Frame", {
-		Name = "Notification",
-		BackgroundColor3 = Theme.Popup,
-		BackgroundTransparency = 0.12,
-		Size = UDim2.fromScale(1, 0),
-		AutomaticSize = Enum.AutomaticSize.Y,
-		Parent = self._notifications,
-	}, {
-		corner(10),
-		stroke(),
-		padding(14, 12),
-		list(3),
-		label({
-			Name = "Title",
-			Text = options.Title or "Notification",
-			Font = FONT_BOLD,
-			TextSize = 15,
-			Size = UDim2.new(1, 0, 0, 18),
-			LayoutOrder = 1,
-		}),
-		label({
-			Name = "Content",
-			Text = options.Content or "",
-			TextColor3 = Theme.SubText,
-			TextTruncate = Enum.TextTruncate.None,
-			TextWrapped = true,
-			Size = UDim2.fromScale(1, 0),
-			AutomaticSize = Enum.AutomaticSize.Y,
-			LayoutOrder = 2,
-			Visible = options.Content ~= nil,
-		}),
-	})
-	task.delay(options.Duration or 4, function()
-		card:Destroy()
-	end)
+-- Ather:Notify in the window's accent colour. Closing the window clears these.
+function Window:Notify(options: { [string]: any }): any
+	assert(not self._destroyed, "This window was closed; use Ather:Notify instead")
+	local merged = table.clone(options)
+	merged.Accent = merged.Accent or self.Accent
+	merged.Parent = merged.Parent or self._parent
+	merged._owner = self
+	return Ather:Notify(merged)
 end
 
 function Window:SelectTab(tab: any)
@@ -1019,24 +1630,6 @@ function Section:AddDropdown(options: { [string]: any }): any
 	return element
 end
 
-local function textBox(props: { [string]: any }): any
-	local merged: { [string]: any } = {
-		BackgroundColor3 = Color3.new(0, 0, 0),
-		BackgroundTransparency = 0.72,
-		Font = FONT,
-		TextSize = 14,
-		TextColor3 = Theme.Text,
-		PlaceholderColor3 = Theme.SubText,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		ClearTextOnFocus = false,
-		ClipsDescendants = true,
-	}
-	for key, value in props do
-		merged[key] = value
-	end
-	return make("TextBox", merged, { corner(6), stroke(), padding(9, 0) })
-end
-
 function Section:AddInput(options: { [string]: any }): any
 	local _, header = self:_row(options, 172)
 	local box = textBox({
@@ -1261,6 +1854,7 @@ function Ather:CreateWindow(options: { [string]: any }?): any
 		Visible = false,
 		Flags = {},
 		_size = size,
+		_parent = settings.Parent,
 		_folder = settings.ConfigFolder or "Ather",
 		_onDestroy = settings.OnDestroy,
 		_tabs = {},
@@ -1269,13 +1863,7 @@ function Ather:CreateWindow(options: { [string]: any }?): any
 	}, Window) :: any
 	window:SetAcrylic(acrylic)
 
-	window._gui = make("ScreenGui", {
-		Name = "Ather",
-		IgnoreGuiInset = true,
-		ResetOnSpawn = false,
-		DisplayOrder = 100,
-		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-	})
+	window._gui = createGui("Ather", 100)
 
 	local function topButton(name: string, offset: number, bars: { number }): any
 		local button = make("TextButton", {
@@ -1353,37 +1941,13 @@ function Ather:CreateWindow(options: { [string]: any }?): any
 		ZIndex = 2,
 	})
 	window._scale = make("UIScale", {})
-	window._root = make("Frame", {
+	window._root = createSurface({
 		Name = "Window",
-		BackgroundColor3 = Theme.Tint,
-		BackgroundTransparency = Theme.TintTransparency,
-		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, 0.5),
 		Size = UDim2.fromOffset(size.X, size.Y),
-		Active = true,
 		Visible = false,
 		Parent = window._gui,
 	}, {
-		corner(Theme.Corner),
-		stroke(0.82),
-		make("UIShadow", {
-			Color = Color3.new(0, 0, 0),
-			Transparency = 0.45,
-			BlurRadius = UDim.new(0, 36),
-			Offset = UDim2.fromOffset(0, 12),
-			-- Otherwise the shadow would darken the clear body too.
-			ShowBehindParent = false,
-		}),
 		window._scale,
-		-- Light falling across the top-left of the glass.
-		make("Frame", {
-			Name = "Sheen",
-			BackgroundColor3 = Color3.new(1, 1, 1),
-			Size = UDim2.fromScale(1, 1),
-		}, {
-			corner(Theme.Corner),
-			make("UIGradient", { Rotation = 55, Transparency = NumberSequence.new(0.9, 1) }),
-		}),
 		make("Frame", {
 			Name = "Divider",
 			BackgroundColor3 = Theme.Line,
@@ -1395,22 +1959,6 @@ function Ather:CreateWindow(options: { [string]: any }?): any
 		topbar,
 		window._sidebar,
 		window._pages,
-	})
-
-	window._notifications = make("Frame", {
-		Name = "Notifications",
-		BackgroundTransparency = 1,
-		AnchorPoint = Vector2.new(1, 1),
-		Position = UDim2.new(1, -20, 1, -20),
-		Size = UDim2.new(0, 280, 1, -40),
-		ZIndex = 10,
-		Parent = window._gui,
-	}, {
-		make("UIListLayout", {
-			Padding = UDim.new(0, 8),
-			SortOrder = Enum.SortOrder.LayoutOrder,
-			VerticalAlignment = Enum.VerticalAlignment.Bottom,
-		}),
 	})
 
 	-- Phones have no toggle key, so they get a small button while the window is hidden.
@@ -1461,7 +2009,7 @@ function Ather:CreateWindow(options: { [string]: any }?): any
 		end
 	end)
 	window:_connect(window._gui:GetPropertyChangedSignal("AbsoluteSize"), function()
-		window._scale.Scale = window:_fitScale()
+		window._scale.Scale = fitScale(window._size)
 	end)
 
 	window._gui.Parent = settings.Parent or resolveParent()
