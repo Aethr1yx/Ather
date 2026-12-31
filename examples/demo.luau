@@ -9,8 +9,8 @@ local Window = Ather:CreateWindow({
 	Title = "Ather",
 	Subtitle = "Demo",
 	ToggleKey = Enum.KeyCode.RightShift,
+	Visible = false, -- opened below, once the loader is done
 })
-Window:SetVisible(false)
 
 local Main = Window:AddTab("Main")
 local Settings = Window:AddTab("Settings")

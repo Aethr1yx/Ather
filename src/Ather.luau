@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-	Ather: a dark purple, clear acrylic UI library for Roblox.
+	Ather: a dark, clear acrylic UI library with a purple accent for Roblox.
 	Usage and the full API are in README.md.
 ]]
 
@@ -13,20 +13,20 @@ local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 
-local Ather = { Version = "0.4.0" }
+local Ather = { Version = "0.5.0" }
 
 local Theme = {
 	Accent = Color3.fromRGB(139, 92, 246),
-	Tint = Color3.fromRGB(32, 10, 66),
-	TintTransparency = 0.25,
-	Surface = Color3.fromRGB(206, 184, 255),
+	Tint = Color3.fromRGB(11, 11, 14),
+	TintTransparency = 0.2,
+	Surface = Color3.fromRGB(255, 255, 255),
 	SurfaceTransparency = 0.955,
 	SurfaceHover = 0.925,
-	Line = Color3.fromRGB(206, 184, 255),
+	Line = Color3.fromRGB(255, 255, 255),
 	LineTransparency = 0.88,
-	Text = Color3.fromRGB(243, 240, 250),
-	SubText = Color3.fromRGB(178, 168, 198),
-	Popup = Color3.fromRGB(28, 13, 54),
+	Text = Color3.fromRGB(242, 242, 246),
+	SubText = Color3.fromRGB(168, 168, 180),
+	Popup = Color3.fromRGB(16, 16, 20),
 	Success = Color3.fromRGB(94, 214, 146),
 	Warning = Color3.fromRGB(245, 190, 88),
 	Error = Color3.fromRGB(245, 108, 108),
@@ -40,6 +40,8 @@ local FONT_BOLD = Enum.Font.BuilderSansBold
 
 local FAST = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 local SMOOTH = TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local OPEN = TweenInfo.new(0.4, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local CLOSE = TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
 
 ---------------------------------------------------------------------------
 -- Helpers
@@ -324,28 +326,41 @@ local function createAcrylic(target: GuiObject, mode: string): () -> ()
 end
 
 -- The clear dark sheet that the window, loader and key prompt are all made of.
-local function createSurface(props: { [string]: any }, children: { Instance }): any
-	local merged: { [string]: any } = {
+-- It unfolds from its middle when opened and folds away when closed. The content
+-- keeps its full size the whole time and is only uncovered, so nothing reflows.
+local function createSurface(name: string, size: Vector2, getAcrylic: () -> string, children: { Instance }): any
+	local full, folded = UDim2.fromOffset(size.X, size.Y), UDim2.fromOffset(size.X * 0.7, 0)
+	local outline = stroke(1)
+	local shadow = make("UIShadow", {
+		Color = Color3.new(0, 0, 0),
+		Transparency = 1,
+		BlurRadius = UDim.new(0, 36),
+		Offset = UDim2.fromOffset(0, 12),
+		-- Otherwise the shadow would darken the clear body too.
+		ShowBehindParent = false,
+	})
+	local content = make("Frame", {
+		Name = "Content",
+		BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = full,
+	}, children)
+	local scale = make("UIScale", { Scale = fitScale(size) })
+	local root = make("Frame", {
+		Name = name,
 		BackgroundColor3 = Theme.Tint,
 		BackgroundTransparency = Theme.TintTransparency,
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5),
+		Size = folded,
 		Active = true,
-	}
-	for key, value in props do
-		merged[key] = value
-	end
-	local root = make("Frame", merged, {
+		Visible = false,
+	}, {
 		corner(Theme.Corner),
-		stroke(0.82),
-		make("UIShadow", {
-			Color = Color3.new(0, 0, 0),
-			Transparency = 0.45,
-			BlurRadius = UDim.new(0, 36),
-			Offset = UDim2.fromOffset(0, 12),
-			-- Otherwise the shadow would darken the clear body too.
-			ShowBehindParent = false,
-		}),
+		outline,
+		shadow,
+		scale,
 		-- Light falling across the top-left of the glass.
 		make("Frame", {
 			Name = "Sheen",
@@ -355,11 +370,55 @@ local function createSurface(props: { [string]: any }, children: { Instance }): 
 			corner(Theme.Corner),
 			make("UIGradient", { Rotation = 55, Transparency = NumberSequence.new(0.9, 1) }),
 		}),
+		make("Frame", {
+			Name = "Clip",
+			BackgroundTransparency = 1,
+			ClipsDescendants = true,
+			Size = UDim2.fromScale(1, 1),
+			ZIndex = 2,
+		}, { content }),
 	})
-	for _, child in children do
-		child.Parent = root
+
+	local surface = { Root = root, Content = content } :: any
+	local isOpen = false
+	local removeAcrylic: (() -> ())? = nil
+	local function animate(info: TweenInfo)
+		tween(root, info, { Size = if isOpen then full else folded })
+		tween(outline, info, { Transparency = if isOpen then 0.82 else 1 })
+		tween(shadow, info, { Transparency = if isOpen then 0.45 else 1 })
 	end
-	return root
+	function surface:Refresh()
+		scale.Scale = fitScale(size)
+	end
+	function surface:RefreshAcrylic()
+		if removeAcrylic then
+			removeAcrylic()
+			removeAcrylic = createAcrylic(root, getAcrylic())
+		end
+	end
+	function surface:Open()
+		isOpen = true
+		self:Refresh()
+		root.Visible = true
+		removeAcrylic = removeAcrylic or createAcrylic(root, getAcrylic())
+		animate(OPEN)
+	end
+	function surface:Close(done: (() -> ())?)
+		isOpen = false
+		animate(CLOSE)
+		task.delay(CLOSE.Time, function()
+			-- Skipped if it was opened again in the meantime.
+			if not isOpen and removeAcrylic then
+				root.Visible = false
+				removeAcrylic()
+				removeAcrylic = nil
+			end
+			if done then
+				done()
+			end
+		end)
+	end
+	return surface
 end
 
 local function createGui(name: string, order: number): any
@@ -372,18 +431,19 @@ local function createGui(name: string, order: number): any
 	})
 end
 
--- A centred glass panel for the loader and key prompt, and a function to remove it.
+-- A centred glass panel for the loader and key prompt, and a function that closes it.
 local function createPanel(name: string, size: Vector2, options: { [string]: any }, children: { Instance }): () -> ()
 	local gui = createGui(name, 110)
-	local scale = make("UIScale", { Scale = fitScale(size) * 0.96 })
-	local root = createSurface({ Name = "Panel", Size = UDim2.fromOffset(size.X, size.Y), Parent = gui }, children)
-	scale.Parent = root
+	local surface = createSurface("Panel", size, function()
+		return options.Acrylic or "Glass"
+	end, children)
+	surface.Root.Parent = gui
 	gui.Parent = options.Parent or resolveParent()
-	tween(scale, SMOOTH, { Scale = fitScale(size) })
-	local removeAcrylic = createAcrylic(root, options.Acrylic or "Glass")
+	surface:Open()
 	return function()
-		removeAcrylic()
-		gui:Destroy()
+		surface:Close(function()
+			gui:Destroy()
+		end)
 	end
 end
 
@@ -990,18 +1050,13 @@ function Window:SetVisible(visible: boolean)
 		return
 	end
 	self.Visible = visible
-	self._root.Visible = visible
 	if self._reopen then
 		self._reopen.Visible = not visible
 	end
 	if visible then
-		local fit = fitScale(self._size)
-		self._scale.Scale = fit * 0.96
-		tween(self._scale, SMOOTH, { Scale = fit })
-		self._removeAcrylic = createAcrylic(self._root, self.Acrylic)
+		self._surface:Open()
 	else
-		self._removeAcrylic()
-		self._removeAcrylic = nil
+		self._surface:Close()
 	end
 end
 
@@ -1012,10 +1067,7 @@ end
 function Window:SetAcrylic(mode: string)
 	assert(mode == "Glass" or mode == "Native" or mode == "Off", 'Acrylic must be "Glass", "Native" or "Off"')
 	self.Acrylic = mode
-	if self._removeAcrylic then
-		self._removeAcrylic()
-		self._removeAcrylic = createAcrylic(self._root, mode)
-	end
+	self._surface:RefreshAcrylic()
 end
 
 function Window:SetAccent(color: Color3)
@@ -1030,8 +1082,8 @@ function Window:Destroy()
 		return
 	end
 	self:_flushSave()
-	self:SetVisible(false)
 	self._destroyed = true
+	self.Visible = false
 	for _, connection in self._connections do
 		connection:Disconnect()
 	end
@@ -1041,7 +1093,9 @@ function Window:Destroy()
 			notice:Close()
 		end
 	end
-	self._gui:Destroy()
+	self._surface:Close(function()
+		self._gui:Destroy()
+	end)
 	for _, callback in self._closeListeners do
 		fire(callback)
 	end
@@ -1067,8 +1121,14 @@ function Window:SelectTab(tab: any)
 		local selected = other == tab
 		other._page.Visible = selected
 		other._marker.Visible = selected
-		tween(other._button, FAST, { BackgroundTransparency = if selected then 0.92 else 1 })
+		tween(other._button, FAST, { BackgroundTransparency = if selected then 0.84 else 1 })
 		tween(other._label, FAST, { TextColor3 = if selected then Theme.Text else Theme.SubText })
+	end
+	if self._selected ~= tab then
+		tab._page.Position = UDim2.fromOffset(0, 18)
+		tween(tab._page, SMOOTH, { Position = UDim2.new() })
+		tab._marker.Size = UDim2.fromOffset(3, 0)
+		tween(tab._marker, SMOOTH, { Size = UDim2.fromOffset(3, 16) })
 	end
 	self._selected = tab
 end
@@ -1086,9 +1146,6 @@ function Window:AddTab(options: any): any
 		Size = UDim2.fromOffset(3, 16),
 		Visible = false,
 	}, { corner(2) })
-	self:_onAccent(function(color)
-		tab._marker.BackgroundColor3 = color
-	end)
 	local textLeft = if options.Icon then 38 else 14
 	tab._label = label({
 		Name = "Title",
@@ -1102,12 +1159,15 @@ function Window:AddTab(options: any): any
 	tab._button = make("TextButton", {
 		Name = options.Title,
 		Text = "",
-		BackgroundColor3 = Theme.Surface,
 		BackgroundTransparency = 1,
 		Size = UDim2.new(1, 0, 0, 34),
 		LayoutOrder = #self._tabs + 1,
 		Parent = self._sidebar,
 	}, { corner(8), tab._marker, tab._label })
+	self:_onAccent(function(color)
+		tab._marker.BackgroundColor3 = color
+		tab._button.BackgroundColor3 = color
+	end)
 	if options.Icon then
 		make("ImageLabel", {
 			Name = "Icon",
@@ -1314,6 +1374,7 @@ function Section:_row(options: { [string]: any }, reserve: number)
 end
 
 -- Gives a row an area underneath that opens and closes when the row is clicked.
+-- Returns the area to put things in, and functions to open it and set its height.
 function Section:_expandable(row: any, header: any, height: number)
 	local chevron = make("Frame", {
 		Name = "Chevron",
@@ -1333,22 +1394,44 @@ function Section:_expandable(row: any, header: any, height: number)
 			Parent = chevron,
 		}, { corner(1) })
 	end
+	local content = make("Frame", {
+		Name = "Content",
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, height),
+	})
 	local body = make("Frame", {
 		Name = "Body",
 		BackgroundTransparency = 1,
-		Size = UDim2.new(1, 0, 0, height),
+		ClipsDescendants = true,
+		Size = UDim2.fromScale(1, 0),
 		LayoutOrder = 2,
 		Visible = false,
 		Parent = row,
-	})
+	}, { content })
+	local isOpen = false
 	local function setOpen(open: boolean)
-		body.Visible = open
-		tween(chevron, FAST, { Rotation = if open then 180 else 0 })
+		isOpen = open
+		body.Visible = true
+		tween(body, SMOOTH, { Size = UDim2.new(1, 0, 0, if open then height else 0) })
+		tween(chevron, SMOOTH, { Rotation = if open then 180 else 0 })
+		if not open then
+			task.delay(SMOOTH.Time, function()
+				-- Still closed, unless it was clicked again meanwhile.
+				body.Visible = isOpen
+			end)
+		end
+	end
+	local function setHeight(newHeight: number)
+		height = newHeight
+		content.Size = UDim2.new(1, 0, 0, height)
+		if isOpen then
+			body.Size = content.Size
+		end
 	end
 	self._window:_connect(header.Activated, function()
-		setOpen(not body.Visible)
+		setOpen(not isOpen)
 	end)
-	return body, setOpen
+	return content, setOpen, setHeight
 end
 
 -- Builds the object handed back to the script. `apply` cleans up and draws a new
@@ -1529,8 +1612,8 @@ function Section:AddSlider(options: { [string]: any }): any
 		-- Adding 0 turns -0 into 0.
 		local clean = tonumber(string.format(format, math.clamp(snapped, min, max))) :: any + 0
 		local alpha = (clean - min) / (max - min)
-		fill.Size = UDim2.fromScale(alpha, 1)
-		knob.Position = UDim2.fromScale(alpha, 0.5)
+		tween(fill, FAST, { Size = UDim2.fromScale(alpha, 1) })
+		tween(knob, FAST, { Position = UDim2.fromScale(alpha, 0.5) })
 		valueLabel.Text = string.format(format, clean) .. (options.Suffix or "")
 		return clean
 	end)
@@ -1565,7 +1648,7 @@ function Section:AddDropdown(options: { [string]: any }): any
 		Size = UDim2.new(0, 164, 0, 18),
 		Parent = header,
 	})
-	local body, setOpen = self:_expandable(row, header, 0)
+	local body, setOpen, setHeight = self:_expandable(row, header, 0)
 	local scroller = make("ScrollingFrame", {
 		Name = "Options",
 		BackgroundTransparency = 1,
@@ -1655,7 +1738,7 @@ function Section:AddDropdown(options: { [string]: any }): any
 				element:Set(value)
 			end)
 		end
-		body.Size = UDim2.new(1, 0, 0, math.min(#choices, 6) * 30 + 6)
+		setHeight(math.min(#choices, 6) * 30 + 6)
 	end
 
 	build(options.Options or {})
@@ -1768,7 +1851,7 @@ function Section:AddColorPicker(options: { [string]: any }): any
 		Size = UDim2.fromOffset(30, 18),
 		Parent = header,
 	}, { corner(5), stroke(0.8) })
-	local body = self:_expandable(row, header, 134)
+	local body = self:_expandable(row, header, 140)
 
 	local function handle(): any
 		return make("Frame", {
@@ -1783,8 +1866,8 @@ function Section:AddColorPicker(options: { [string]: any }): any
 	local field = make("TextButton", {
 		Name = "Field",
 		Text = "",
-		Position = UDim2.fromOffset(14, 0),
-		Size = UDim2.new(1, -150, 1, -14),
+		Position = UDim2.fromOffset(14, 6),
+		Size = UDim2.new(1, -150, 1, -20),
 		Parent = body,
 	}, {
 		corner(6),
@@ -1812,7 +1895,7 @@ function Section:AddColorPicker(options: { [string]: any }): any
 		Text = "",
 		BackgroundColor3 = Color3.new(1, 1, 1),
 		AnchorPoint = Vector2.new(1, 0),
-		Position = UDim2.new(1, -14, 0, 4),
+		Position = UDim2.new(1, -14, 0, 10),
 		Size = UDim2.fromOffset(110, 12),
 		Parent = body,
 	}, { corner(6), make("UIGradient", { Color = ColorSequence.new(rainbow) }), hueHandle })
@@ -1820,7 +1903,7 @@ function Section:AddColorPicker(options: { [string]: any }): any
 		Name = "Hex",
 		Text = "",
 		AnchorPoint = Vector2.new(1, 0),
-		Position = UDim2.new(1, -14, 0, 30),
+		Position = UDim2.new(1, -14, 0, 36),
 		Size = UDim2.fromOffset(110, 26),
 		Parent = body,
 	})
@@ -1892,14 +1975,12 @@ end
 function Ather:CreateWindow(options: { [string]: any }?): any
 	local settings: { [string]: any } = options or {}
 	local size: Vector2 = settings.Size or Vector2.new(620, 420)
-	local acrylic = settings.Acrylic or "Glass"
 	local window = setmetatable({
 		Accent = settings.Accent or Theme.Accent,
-		Acrylic = "Off",
+		Acrylic = settings.Acrylic or "Glass",
 		ToggleKey = settings.ToggleKey or Enum.KeyCode.RightShift,
 		Visible = false,
 		Flags = {},
-		_size = size,
 		_parent = settings.Parent,
 		_folder = settings.ConfigFolder or "Ather",
 		_closeListeners = { settings.OnDestroy },
@@ -1907,8 +1988,6 @@ function Ather:CreateWindow(options: { [string]: any }?): any
 		_connections = {},
 		_accentListeners = {},
 	}, Window) :: any
-	window:SetAcrylic(acrylic)
-
 	window._gui = createGui("Ather", 100)
 
 	local function topButton(name: string, offset: number, bars: { number }): any
@@ -1982,18 +2061,14 @@ function Ather:CreateWindow(options: { [string]: any }?): any
 	window._pages = make("Frame", {
 		Name = "Pages",
 		BackgroundTransparency = 1,
+		ClipsDescendants = true,
 		Position = UDim2.fromOffset(175, 52),
 		Size = UDim2.new(1, -183, 1, -53),
 		ZIndex = 2,
 	})
-	window._scale = make("UIScale", {})
-	window._root = createSurface({
-		Name = "Window",
-		Size = UDim2.fromOffset(size.X, size.Y),
-		Visible = false,
-		Parent = window._gui,
-	}, {
-		window._scale,
+	window._surface = createSurface("Window", size, function()
+		return window.Acrylic
+	end, {
 		make("Frame", {
 			Name = "Divider",
 			BackgroundColor3 = Theme.Line,
@@ -2006,6 +2081,8 @@ function Ather:CreateWindow(options: { [string]: any }?): any
 		window._sidebar,
 		window._pages,
 	})
+	window._root = window._surface.Root
+	window._root.Parent = window._gui
 
 	-- Phones have no toggle key, so they get a small button while the window is hidden.
 	if UserInputService.TouchEnabled then
@@ -2055,11 +2132,13 @@ function Ather:CreateWindow(options: { [string]: any }?): any
 		end
 	end)
 	window:_connect(window._gui:GetPropertyChangedSignal("AbsoluteSize"), function()
-		window._scale.Scale = fitScale(window._size)
+		window._surface:Refresh()
 	end)
 
 	window._gui.Parent = settings.Parent or resolveParent()
-	window:SetVisible(true)
+	if settings.Visible ~= false then
+		window:SetVisible(true)
+	end
 	return window
 end
 
@@ -2072,6 +2151,7 @@ function Ather:LoadGame(options: { [string]: any }): any
 	if shared.AtherHub then
 		shared.AtherHub:Destroy()
 		shared.AtherHub = nil
+		task.wait(CLOSE.Time + 0.05)
 	end
 
 	local loader = self:CreateLoader(options)
@@ -2088,8 +2168,8 @@ function Ather:LoadGame(options: { [string]: any }): any
 	local settings = table.clone(options)
 	settings.Subtitle = options.Subtitle or current.Name
 	settings.ConfigFolder = `{options.ConfigFolder or "Ather"}/games/{current.UniverseId}`
+	settings.Visible = false
 	local window = self:CreateWindow(settings)
-	window:SetVisible(false)
 	shared.AtherHub = window
 
 	-- One broken module shouldn't take the rest of the menu down with it.
