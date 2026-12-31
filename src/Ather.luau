@@ -1,0 +1,1472 @@
+--!nonstrict
+--[[
+	Ather: a dark, clear acrylic UI library for Roblox.
+	Usage and the full API are in README.md.
+]]
+
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local Lighting = game:GetService("Lighting")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+
+local Ather = { Version = "0.1.0" }
+
+local Theme = {
+	Accent = Color3.fromRGB(122, 162, 255),
+	Tint = Color3.fromRGB(11, 12, 16),
+	TintTransparency = 0.32,
+	Surface = Color3.fromRGB(255, 255, 255),
+	SurfaceTransparency = 0.955,
+	SurfaceHover = 0.925,
+	Line = Color3.fromRGB(255, 255, 255),
+	LineTransparency = 0.88,
+	Text = Color3.fromRGB(240, 242, 247),
+	SubText = Color3.fromRGB(168, 173, 186),
+	Popup = Color3.fromRGB(16, 17, 22),
+	Corner = 14,
+}
+Ather.Theme = Theme
+
+local FONT = Enum.Font.BuilderSans
+local FONT_MEDIUM = Enum.Font.BuilderSansMedium
+local FONT_BOLD = Enum.Font.BuilderSansBold
+
+local FAST = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local SMOOTH = TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+
+---------------------------------------------------------------------------
+-- Helpers
+---------------------------------------------------------------------------
+
+local function make(class: string, props: { [string]: any }, children: { Instance }?): any
+	local object = Instance.new(class) :: any
+	if object:IsA("GuiObject") then
+		object.BorderSizePixel = 0
+	end
+	if object:IsA("GuiButton") then
+		object.AutoButtonColor = false
+	end
+	for key, value in props do
+		if key ~= "Parent" then
+			object[key] = value
+		end
+	end
+	for _, child in children or {} do
+		child.Parent = object
+	end
+	object.Parent = props.Parent
+	return object
+end
+
+local function corner(radius: number): any
+	return make("UICorner", { CornerRadius = UDim.new(0, radius) })
+end
+
+local function stroke(transparency: number?): any
+	return make("UIStroke", {
+		Color = Theme.Line,
+		Transparency = transparency or Theme.LineTransparency,
+		Thickness = 1,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	})
+end
+
+local function padding(x: number, y: number): any
+	return make("UIPadding", {
+		PaddingLeft = UDim.new(0, x),
+		PaddingRight = UDim.new(0, x),
+		PaddingTop = UDim.new(0, y),
+		PaddingBottom = UDim.new(0, y),
+	})
+end
+
+local function list(gap: number): any
+	return make("UIListLayout", {
+		Padding = UDim.new(0, gap),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	})
+end
+
+local function label(props: { [string]: any }): any
+	local merged: { [string]: any } = {
+		BackgroundTransparency = 1,
+		Font = FONT,
+		TextSize = 14,
+		TextColor3 = Theme.Text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}
+	for key, value in props do
+		merged[key] = value
+	end
+	return make("TextLabel", merged)
+end
+
+local function tween(object: Instance, info: TweenInfo, goal: { [string]: any })
+	TweenService:Create(object, info, goal):Play()
+end
+
+-- User callbacks run in their own thread, so an error in one never breaks the UI.
+local function fire(callback: any, ...)
+	if callback then
+		task.spawn(callback, ...)
+	end
+end
+
+local function isPress(input: InputObject): boolean
+	return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+end
+
+local function toHex(color: Color3): string
+	return "#" .. color:ToHex():upper()
+end
+
+local function fromHex(text: string): Color3?
+	local hex = text:match("^%s*#?(%x%x%x%x%x%x)%s*$")
+	return if hex then Color3.fromHex(hex) else nil
+end
+
+local function resolveParent(): Instance
+	if gethui then
+		return gethui()
+	end
+	return Players.LocalPlayer:WaitForChild("PlayerGui")
+end
+
+---------------------------------------------------------------------------
+-- Acrylic
+--
+-- "Glass"  A thin Glass part sits right in front of the camera, sized to match
+--          the window, and a near-only depth of field blurs what is behind it.
+--          It needs a high enough graphics level; below that the window simply
+--          stays clear and dark.
+-- "Native" Roblox's own UIBlur. It was still a Studio beta in December 2026, so
+--          it draws nothing in live games until Roblox ships it to the client.
+-- "Off"    No blur, only the dark tint.
+---------------------------------------------------------------------------
+
+local GLASS_DEPTH = 0.001
+
+local depthOfField: DepthOfFieldEffect? = nil
+local depthOfFieldUsers = 0
+local suspended: { [DepthOfFieldEffect]: boolean } = {}
+
+-- A second depth of field fights with ours, so the game's own ones are paused
+-- while a glass window is showing and put back afterwards.
+local function acquireDepthOfField()
+	depthOfFieldUsers += 1
+	if depthOfFieldUsers > 1 then
+		return
+	end
+	for _, holder in { Lighting :: Instance, workspace.CurrentCamera :: any } do
+		for _, effect in holder:GetChildren() do
+			if effect:IsA("DepthOfFieldEffect") and effect.Enabled then
+				suspended[effect] = true
+				effect.Enabled = false
+			end
+		end
+	end
+	depthOfField = make("DepthOfFieldEffect", {
+		Name = "AtherBlur",
+		FarIntensity = 0,
+		NearIntensity = 1,
+		FocusDistance = 0.05,
+		InFocusRadius = 0.1,
+		Parent = Lighting,
+	})
+end
+
+local function releaseDepthOfField()
+	depthOfFieldUsers -= 1
+	if depthOfFieldUsers > 0 then
+		return
+	end
+	if depthOfField then
+		depthOfField:Destroy()
+		depthOfField = nil
+	end
+	for effect in suspended do
+		if effect.Parent then
+			effect.Enabled = true
+		end
+	end
+	table.clear(suspended)
+end
+
+local function createGlass(target: GuiObject)
+	local mesh = make("SpecialMesh", { MeshType = Enum.MeshType.Brick })
+	local part = make("Part", {
+		Name = "AtherGlass",
+		Color = Color3.new(0, 0, 0),
+		Material = Enum.Material.Glass,
+		Transparency = 0.98,
+		Size = Vector3.new(1, 1, 0),
+		Anchored = true,
+		CanCollide = false,
+		CanQuery = false,
+		CanTouch = false,
+		CastShadow = false,
+		Locked = true,
+	}, { mesh })
+
+	local function update()
+		local camera = workspace.CurrentCamera
+		if not camera then
+			return
+		end
+		local position, size = target.AbsolutePosition, target.AbsoluteSize
+		-- The glass is square-cornered. Pulling it in by r * (1 - 1/sqrt(2)) keeps
+		-- its corners inside the window's rounded ones.
+		local inset = math.ceil(Theme.Corner * 0.293)
+		local first = position + Vector2.new(inset, inset)
+		local last = position + size - Vector2.new(inset, inset)
+		if last.X <= first.X or last.Y <= first.Y then
+			part.Parent = nil
+			return
+		end
+		-- Everything is worked out relative to the camera and applied as a mesh offset.
+		-- World positions are 32-bit, so far from the origin of a big map they are
+		-- too coarse to place something 0.001 studs away.
+		local frame = camera.CFrame
+		local near = math.abs(camera.NearPlaneZ)
+		local rayStart = (camera:ScreenPointToRay(first.X, first.Y).Origin - frame.Position):Dot(frame.LookVector)
+		local depth = GLASS_DEPTH + (if rayStart > near / 2 then near else 0)
+		local function project(point: Vector2): Vector3
+			local ray = camera:ScreenPointToRay(point.X, point.Y)
+			local direction = frame:VectorToObjectSpace(ray.Direction)
+			return direction * (depth / -direction.Z)
+		end
+		local a, b = project(first), project(last)
+		mesh.Scale = Vector3.new(math.abs(b.X - a.X), math.abs(b.Y - a.Y), 0)
+		mesh.Offset = (a + b) / 2
+		part.CFrame = frame
+		part.Parent = camera
+	end
+
+	local stepName = "AtherGlass" .. HttpService:GenerateGUID(false)
+	acquireDepthOfField()
+	RunService:BindToRenderStep(stepName, Enum.RenderPriority.Camera.Value + 1, update)
+
+	return function()
+		RunService:UnbindFromRenderStep(stepName)
+		part:Destroy()
+		releaseDepthOfField()
+	end
+end
+
+-- Starts the blur behind `target` and returns a function that removes it.
+local function createAcrylic(target: GuiObject, mode: string): () -> ()
+	if mode == "Native" then
+		local ok, blur = pcall(function()
+			return make("UIBlur", { Strength = (Enum :: any).UIBlurStrength.Heavy, Parent = target })
+		end)
+		if ok then
+			return function()
+				blur:Destroy()
+			end
+		end
+		mode = "Glass"
+	end
+	if mode == "Glass" then
+		return createGlass(target)
+	end
+	return function() end
+end
+
+---------------------------------------------------------------------------
+-- Window
+---------------------------------------------------------------------------
+
+local Window = {}
+Window.__index = Window
+local Tab = {}
+Tab.__index = Tab
+local Section = {}
+Section.__index = Section
+
+function Window:_connect(signal: RBXScriptSignal, callback: any)
+	table.insert(self._connections, signal:Connect(callback))
+end
+
+-- Runs `apply` now and again whenever the accent colour changes.
+function Window:_onAccent(apply: (Color3) -> ())
+	table.insert(self._accentListeners, apply)
+	apply(self.Accent)
+end
+
+-- Calls onMove(position) while `button` is held, for sliders, pickers and dragging.
+function Window:_bindDrag(button: GuiObject, onMove: (Vector3) -> (), onStart: ((Vector3) -> ())?, onStop: (() -> ())?)
+	local active: InputObject? = nil
+	self:_connect(button.InputBegan, function(input)
+		if isPress(input) and not active then
+			active = input
+			if onStart then
+				onStart(input.Position)
+			end
+			onMove(input.Position)
+		end
+	end)
+	self:_connect(UserInputService.InputChanged, function(input)
+		if not active then
+			return
+		end
+		local mouse = active.UserInputType == Enum.UserInputType.MouseButton1
+		if input == active or (mouse and input.UserInputType == Enum.UserInputType.MouseMovement) then
+			onMove(input.Position)
+		end
+	end)
+	self:_connect(UserInputService.InputEnded, function(input)
+		if active and (input == active or (input.UserInputType == active.UserInputType and isPress(input))) then
+			active = nil
+			if onStop then
+				onStop()
+			end
+		end
+	end)
+end
+
+function Window:_fitScale(): number
+	local camera = workspace.CurrentCamera
+	if not camera then
+		return 1
+	end
+	local viewport = camera.ViewportSize
+	return math.clamp(math.min((viewport.X - 24) / self._size.X, (viewport.Y - 24) / self._size.Y), 0.4, 1)
+end
+
+function Window:SetVisible(visible: boolean)
+	if self._destroyed or visible == self.Visible then
+		return
+	end
+	self.Visible = visible
+	self._root.Visible = visible
+	if self._reopen then
+		self._reopen.Visible = not visible
+	end
+	if visible then
+		local fit = self:_fitScale()
+		self._scale.Scale = fit * 0.96
+		tween(self._scale, SMOOTH, { Scale = fit })
+		self._removeAcrylic = createAcrylic(self._root, self.Acrylic)
+	else
+		self._removeAcrylic()
+		self._removeAcrylic = nil
+	end
+end
+
+function Window:Toggle()
+	self:SetVisible(not self.Visible)
+end
+
+function Window:SetAcrylic(mode: string)
+	assert(mode == "Glass" or mode == "Native" or mode == "Off", 'Acrylic must be "Glass", "Native" or "Off"')
+	self.Acrylic = mode
+	if self._removeAcrylic then
+		self._removeAcrylic()
+		self._removeAcrylic = createAcrylic(self._root, mode)
+	end
+end
+
+function Window:SetAccent(color: Color3)
+	self.Accent = color
+	for _, apply in self._accentListeners do
+		apply(color)
+	end
+end
+
+function Window:Destroy()
+	if self._destroyed then
+		return
+	end
+	self:SetVisible(false)
+	self._destroyed = true
+	for _, connection in self._connections do
+		connection:Disconnect()
+	end
+	table.clear(self._connections)
+	self._gui:Destroy()
+	fire(self._onDestroy)
+end
+
+function Window:Notify(options: { [string]: any })
+	if self._destroyed then
+		return
+	end
+	local card = make("Frame", {
+		Name = "Notification",
+		BackgroundColor3 = Theme.Popup,
+		BackgroundTransparency = 0.12,
+		Size = UDim2.fromScale(1, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		Parent = self._notifications,
+	}, {
+		corner(10),
+		stroke(),
+		padding(14, 12),
+		list(3),
+		label({
+			Name = "Title",
+			Text = options.Title or "Notification",
+			Font = FONT_BOLD,
+			TextSize = 15,
+			Size = UDim2.new(1, 0, 0, 18),
+			LayoutOrder = 1,
+		}),
+		label({
+			Name = "Content",
+			Text = options.Content or "",
+			TextColor3 = Theme.SubText,
+			TextTruncate = Enum.TextTruncate.None,
+			TextWrapped = true,
+			Size = UDim2.fromScale(1, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			LayoutOrder = 2,
+			Visible = options.Content ~= nil,
+		}),
+	})
+	task.delay(options.Duration or 4, function()
+		card:Destroy()
+	end)
+end
+
+function Window:SelectTab(tab: any)
+	for _, other in self._tabs do
+		local selected = other == tab
+		other._page.Visible = selected
+		other._marker.Visible = selected
+		tween(other._button, FAST, { BackgroundTransparency = if selected then 0.92 else 1 })
+		tween(other._label, FAST, { TextColor3 = if selected then Theme.Text else Theme.SubText })
+	end
+	self._selected = tab
+end
+
+function Window:AddTab(options: any): any
+	if type(options) == "string" then
+		options = { Title = options }
+	end
+	local tab = setmetatable({ Title = options.Title, _window = self, _order = 0 }, Tab) :: any
+
+	tab._marker = make("Frame", {
+		Name = "Marker",
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.fromScale(0, 0.5),
+		Size = UDim2.fromOffset(3, 16),
+		Visible = false,
+	}, { corner(2) })
+	self:_onAccent(function(color)
+		tab._marker.BackgroundColor3 = color
+	end)
+	local textLeft = if options.Icon then 38 else 14
+	tab._label = label({
+		Name = "Title",
+		Text = options.Title,
+		Font = FONT_MEDIUM,
+		TextSize = 15,
+		TextColor3 = Theme.SubText,
+		Position = UDim2.fromOffset(textLeft, 0),
+		Size = UDim2.new(1, -textLeft - 8, 1, 0),
+	})
+	tab._button = make("TextButton", {
+		Name = options.Title,
+		Text = "",
+		BackgroundColor3 = Theme.Surface,
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 34),
+		LayoutOrder = #self._tabs + 1,
+		Parent = self._sidebar,
+	}, { corner(8), tab._marker, tab._label })
+	if options.Icon then
+		make("ImageLabel", {
+			Name = "Icon",
+			Image = options.Icon,
+			ImageColor3 = Theme.Text,
+			BackgroundTransparency = 1,
+			AnchorPoint = Vector2.new(0, 0.5),
+			Position = UDim2.new(0, 13, 0.5, 0),
+			Size = UDim2.fromOffset(17, 17),
+			Parent = tab._button,
+		})
+	end
+
+	tab._page = make("ScrollingFrame", {
+		Name = options.Title,
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		ScrollBarThickness = 3,
+		ScrollBarImageColor3 = Theme.Line,
+		ScrollBarImageTransparency = 0.75,
+		Visible = false,
+		Parent = self._pages,
+	}, {
+		list(16),
+		-- One pixel at the edges, or the scrolling frame clips the row outlines.
+		make("UIPadding", {
+			PaddingLeft = UDim.new(0, 1),
+			PaddingRight = UDim.new(0, 9),
+			PaddingTop = UDim.new(0, 1),
+			PaddingBottom = UDim.new(0, 14),
+		}),
+	})
+
+	self:_connect(tab._button.Activated, function()
+		self:SelectTab(tab)
+	end)
+	table.insert(self._tabs, tab)
+	if #self._tabs == 1 then
+		self:SelectTab(tab)
+	end
+	return tab
+end
+
+---------------------------------------------------------------------------
+-- Config
+---------------------------------------------------------------------------
+
+function Window:ExportConfig(): string
+	local values = {}
+	for flag, element in self.Flags do
+		values[flag] = element:_encode()
+	end
+	return HttpService:JSONEncode(values)
+end
+
+function Window:ImportConfig(json: string): boolean
+	local ok, values = pcall(HttpService.JSONDecode, HttpService, json)
+	if not ok or type(values) ~= "table" then
+		return false
+	end
+	for flag, raw in values do
+		local element = self.Flags[flag]
+		if element then
+			-- A value saved by an older version of a script may no longer fit.
+			local loaded, problem = pcall(element._decode, element, raw)
+			if not loaded then
+				warn(`[Ather] Skipped saved value for "{flag}": {problem}`)
+			end
+		end
+	end
+	return true
+end
+
+function Window:_configPath(name: string): string
+	assert(name:match("^[%w_%- ]+$"), "Config names can only use letters, numbers, spaces, - and _")
+	return `{self._folder}/{name}.json`
+end
+
+-- Both return false where the environment has no file functions, such as Studio.
+function Window:SaveConfig(name: string): boolean
+	local path = self:_configPath(name)
+	if not (writefile and isfolder and makefolder) then
+		return false
+	end
+	if not isfolder(self._folder) then
+		makefolder(self._folder)
+	end
+	writefile(path, self:ExportConfig())
+	return true
+end
+
+function Window:LoadConfig(name: string): boolean
+	local path = self:_configPath(name)
+	if not (readfile and isfile and isfile(path)) then
+		return false
+	end
+	return self:ImportConfig(readfile(path))
+end
+
+---------------------------------------------------------------------------
+-- Sections and rows
+---------------------------------------------------------------------------
+
+function Tab:AddSection(title: string?): any
+	self._order += 1
+	local frame = make("Frame", {
+		Name = title or "Section",
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		LayoutOrder = self._order,
+		Parent = self._page,
+	}, { list(6) })
+	if title then
+		label({
+			Name = "Heading",
+			Text = title,
+			Font = FONT_BOLD,
+			TextSize = 13,
+			TextColor3 = Theme.SubText,
+			Size = UDim2.new(1, 0, 0, 20),
+			LayoutOrder = 0,
+			Parent = frame,
+		})
+	end
+	return setmetatable({ _window = self._window, _page = self._page, _frame = frame, _order = 0 }, Section)
+end
+
+-- The shared shell: a clear card with a title, a description and room on the
+-- right for a control. `reserve` is how many pixels that control needs.
+function Section:_row(options: { [string]: any }, reserve: number)
+	self._order += 1
+	local described = options.Description ~= nil
+	local height = if described then 54 else 40
+	local header = make("TextButton", {
+		Name = "Header",
+		Text = "",
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, height),
+		LayoutOrder = 1,
+	}, {
+		label({
+			Name = "Title",
+			Text = options.Title,
+			Font = FONT_MEDIUM,
+			TextSize = 15,
+			Position = UDim2.fromOffset(14, if described then 9 else 0),
+			Size = UDim2.new(1, -28 - reserve, 0, if described then 18 else height),
+		}),
+	})
+	if described then
+		label({
+			Name = "Description",
+			Text = options.Description,
+			TextSize = 13,
+			TextColor3 = Theme.SubText,
+			Position = UDim2.fromOffset(14, 28),
+			Size = UDim2.new(1, -28 - reserve, 0, 16),
+			Parent = header,
+		})
+	end
+	local row = make("Frame", {
+		Name = options.Title,
+		BackgroundColor3 = Theme.Surface,
+		BackgroundTransparency = Theme.SurfaceTransparency,
+		Size = UDim2.fromScale(1, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		LayoutOrder = self._order,
+		Parent = self._frame,
+	}, { corner(9), stroke(0.92), list(0), header })
+
+	self._window:_connect(header.MouseEnter, function()
+		tween(row, FAST, { BackgroundTransparency = Theme.SurfaceHover })
+	end)
+	self._window:_connect(header.MouseLeave, function()
+		tween(row, FAST, { BackgroundTransparency = Theme.SurfaceTransparency })
+	end)
+	return row, header
+end
+
+-- Gives a row an area underneath that opens and closes when the row is clicked.
+function Section:_expandable(row: any, header: any, height: number)
+	local chevron = make("Frame", {
+		Name = "Chevron",
+		BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -14, 0.5, 0),
+		Size = UDim2.fromOffset(10, 10),
+		Parent = header,
+	})
+	for side = -1, 1, 2 do
+		make("Frame", {
+			BackgroundColor3 = Theme.SubText,
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.new(0.5, side * 2, 0.5, 0),
+			Size = UDim2.fromOffset(7, 2),
+			Rotation = side * -45,
+			Parent = chevron,
+		}, { corner(1) })
+	end
+	local body = make("Frame", {
+		Name = "Body",
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, height),
+		LayoutOrder = 2,
+		Visible = false,
+		Parent = row,
+	})
+	local function setOpen(open: boolean)
+		body.Visible = open
+		tween(chevron, FAST, { Rotation = if open then 180 else 0 })
+	end
+	self._window:_connect(header.Activated, function()
+		setOpen(not body.Visible)
+	end)
+	return body, setOpen
+end
+
+-- Builds the object handed back to the script. `apply` cleans up and draws a new
+-- value and returns what was stored.
+function Section:_element(options: { [string]: any }, initial: any, apply: (any) -> any): any
+	local element = { Flag = options.Flag, _listeners = {} } :: any
+	function element:Set(value)
+		self.Value = apply(value)
+		fire(options.Callback, self.Value)
+		for _, listener in self._listeners do
+			fire(listener, self.Value)
+		end
+	end
+	function element:OnChanged(callback)
+		table.insert(self._listeners, callback)
+	end
+	function element:_encode()
+		return self.Value
+	end
+	function element:_decode(raw)
+		self:Set(raw)
+	end
+	element.Value = apply(initial)
+	if options.Flag then
+		assert(self._window.Flags[options.Flag] == nil, `Flag "{options.Flag}" is already in use`)
+		self._window.Flags[options.Flag] = element
+	end
+	return element
+end
+
+---------------------------------------------------------------------------
+-- Controls
+---------------------------------------------------------------------------
+
+function Section:AddLabel(text: string): any
+	self._order += 1
+	local object = label({
+		Name = "Label",
+		Text = text,
+		TextColor3 = Theme.SubText,
+		TextTruncate = Enum.TextTruncate.None,
+		TextWrapped = true,
+		Size = UDim2.fromScale(1, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		LayoutOrder = self._order,
+		Parent = self._frame,
+	})
+	return {
+		Set = function(_, value: string)
+			object.Text = value
+		end,
+	}
+end
+
+function Section:AddButton(options: { [string]: any })
+	local _, header = self:_row(options, 24)
+	local arrow = make("Frame", {
+		Name = "Arrow",
+		BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -14, 0.5, 0),
+		Size = UDim2.fromOffset(10, 10),
+		Parent = header,
+	})
+	for side = -1, 1, 2 do
+		make("Frame", {
+			BackgroundColor3 = Theme.SubText,
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.new(0.5, 0, 0.5, side * 2),
+			Size = UDim2.fromOffset(7, 2),
+			Rotation = side * -45,
+			Parent = arrow,
+		}, { corner(1) })
+	end
+	self._window:_connect(header.Activated, function()
+		fire(options.Callback)
+	end)
+end
+
+function Section:AddToggle(options: { [string]: any }): any
+	local window = self._window
+	local _, header = self:_row(options, 48)
+	local knob = make("Frame", {
+		Name = "Knob",
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 3, 0.5, 0),
+		Size = UDim2.fromOffset(14, 14),
+	}, { corner(7) })
+	local switch = make("Frame", {
+		Name = "Switch",
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -14, 0.5, 0),
+		Size = UDim2.fromOffset(36, 20),
+		Parent = header,
+	}, { corner(10), knob })
+
+	local element
+	local function draw(on: boolean)
+		tween(switch, FAST, {
+			BackgroundColor3 = if on then window.Accent else Theme.Surface,
+			BackgroundTransparency = if on then 0 else 0.86,
+		})
+		tween(knob, FAST, {
+			Position = if on then UDim2.new(1, -17, 0.5, 0) else UDim2.new(0, 3, 0.5, 0),
+			BackgroundTransparency = if on then 0 else 0.25,
+		})
+	end
+	element = self:_element(options, options.Default, function(value)
+		local on = value == true
+		draw(on)
+		return on
+	end)
+	window:_onAccent(function()
+		draw(element.Value)
+	end)
+	window:_connect(header.Activated, function()
+		element:Set(not element.Value)
+	end)
+	return element
+end
+
+function Section:AddSlider(options: { [string]: any }): any
+	local window = self._window
+	local min, max, step = options.Min or 0, options.Max or 100, options.Step or 1
+	assert(max > min and step > 0, "A slider needs Max above Min and a Step above 0")
+	-- Decimal places in Step, so 0.1 + 0.2 shows and saves as 0.3.
+	local decimals = 0
+	while decimals < 6 and math.abs(step * 10 ^ decimals - math.round(step * 10 ^ decimals)) > 1e-6 do
+		decimals += 1
+	end
+	local format = `%.{decimals}f`
+
+	local row, header = self:_row(options, 90)
+	local valueLabel = label({
+		Name = "Value",
+		TextXAlignment = Enum.TextXAlignment.Right,
+		TextColor3 = Theme.SubText,
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -14, 0.5, 0),
+		Size = UDim2.new(0, 84, 0, 18),
+		Parent = header,
+	})
+	local fill = make("Frame", { Name = "Fill", Size = UDim2.fromScale(0, 1) }, { corner(2) })
+	local knob = make("Frame", {
+		Name = "Knob",
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Size = UDim2.fromOffset(12, 12),
+		ZIndex = 2,
+	}, { corner(6) })
+	local track = make("Frame", {
+		Name = "Track",
+		BackgroundColor3 = Theme.Surface,
+		BackgroundTransparency = 0.86,
+		Position = UDim2.fromOffset(14, 4),
+		Size = UDim2.new(1, -28, 0, 4),
+	}, { corner(2), fill, knob })
+	local hitbox = make("TextButton", {
+		Name = "Hitbox",
+		Text = "",
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 20),
+		LayoutOrder = 2,
+		Parent = row,
+	}, { track })
+	window:_onAccent(function(color)
+		fill.BackgroundColor3 = color
+	end)
+
+	local element = self:_element(options, options.Default or min, function(value)
+		value = assert(tonumber(value), "Slider values must be numbers")
+		local snapped = min + math.round((value - min) / step) * step
+		-- Adding 0 turns -0 into 0.
+		local clean = tonumber(string.format(format, math.clamp(snapped, min, max))) :: any + 0
+		local alpha = (clean - min) / (max - min)
+		fill.Size = UDim2.fromScale(alpha, 1)
+		knob.Position = UDim2.fromScale(alpha, 0.5)
+		valueLabel.Text = string.format(format, clean) .. (options.Suffix or "")
+		return clean
+	end)
+	window:_bindDrag(hitbox, function(position)
+		local alpha = math.clamp((position.X - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
+		local before = element.Value
+		local snapped = min + math.round((max - min) * alpha / step) * step
+		if math.abs(math.clamp(snapped, min, max) - before) > step * 1e-3 then
+			element:Set(snapped)
+		end
+	end, function()
+		self._page.ScrollingEnabled = false
+	end, function()
+		self._page.ScrollingEnabled = true
+	end)
+	return element
+end
+
+function Section:AddDropdown(options: { [string]: any }): any
+	local window = self._window
+	local multi = options.Multi == true
+	local choices: { string } = {}
+	local buttons: { [string]: any } = {}
+
+	local row, header = self:_row(options, 190)
+	local valueLabel = label({
+		Name = "Value",
+		TextXAlignment = Enum.TextXAlignment.Right,
+		TextColor3 = Theme.SubText,
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -34, 0.5, 0),
+		Size = UDim2.new(0, 164, 0, 18),
+		Parent = header,
+	})
+	local body, setOpen = self:_expandable(row, header, 0)
+	local scroller = make("ScrollingFrame", {
+		Name = "Options",
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(8, 0),
+		Size = UDim2.new(1, -16, 1, -8),
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		ScrollBarThickness = 3,
+		ScrollBarImageColor3 = Theme.Line,
+		ScrollBarImageTransparency = 0.75,
+		Parent = body,
+	}, { list(2) })
+
+	local element
+	local function isChosen(value: any, choice: string): boolean
+		if multi then
+			return table.find(value, choice) ~= nil
+		end
+		return value == choice
+	end
+	local function draw(value: any)
+		if multi then
+			valueLabel.Text = if #value > 0 then table.concat(value, ", ") else "None"
+		else
+			valueLabel.Text = value or "None"
+		end
+		for choice, button in buttons do
+			local chosen = isChosen(value, choice)
+			button.BackgroundTransparency = if chosen then 0.8 else 1
+			button.Title.TextColor3 = if chosen then Theme.Text else Theme.SubText
+		end
+	end
+	-- Keeps only real options. Multi values follow the order of the list.
+	local function clean(value: any): any
+		if multi then
+			local wanted, kept = if type(value) == "table" then value else {}, {}
+			for _, choice in choices do
+				if table.find(wanted, choice) then
+					table.insert(kept, choice)
+				end
+			end
+			return kept
+		end
+		return if table.find(choices, value) then value else nil
+	end
+	local function build(newChoices: { string })
+		for _, button in buttons do
+			button:Destroy()
+		end
+		table.clear(buttons)
+		choices = table.clone(newChoices)
+		for index, choice in choices do
+			assert(type(choice) == "string" and not buttons[choice], "Dropdown options must be unique strings")
+			local button = make("TextButton", {
+				Name = "Option",
+				Text = "",
+				BackgroundColor3 = window.Accent,
+				BackgroundTransparency = 1,
+				Size = UDim2.new(1, 0, 0, 28),
+				LayoutOrder = index,
+				Parent = scroller,
+			}, {
+				corner(6),
+				label({
+					Name = "Title",
+					Text = choice,
+					Position = UDim2.fromOffset(8, 0),
+					Size = UDim2.new(1, -16, 1, 0),
+				}),
+			})
+			buttons[choice] = button
+			-- Not tracked by the window: destroying the button disconnects it.
+			button.Activated:Connect(function()
+				if not multi then
+					element:Set(choice)
+					setOpen(false)
+					return
+				end
+				local value = table.clone(element.Value)
+				local at = table.find(value, choice)
+				if at then
+					table.remove(value, at)
+				else
+					table.insert(value, choice)
+				end
+				element:Set(value)
+			end)
+		end
+		body.Size = UDim2.new(1, 0, 0, math.min(#choices, 6) * 30 + 6)
+	end
+
+	build(options.Options or {})
+	element = self:_element(options, options.Default, function(value)
+		local result = clean(value)
+		draw(result)
+		return result
+	end)
+	function element:SetOptions(newChoices)
+		build(newChoices)
+		self:Set(self.Value)
+	end
+	window:_onAccent(function(color)
+		for _, button in buttons do
+			button.BackgroundColor3 = color
+		end
+	end)
+	return element
+end
+
+local function textBox(props: { [string]: any }): any
+	local merged: { [string]: any } = {
+		BackgroundColor3 = Color3.new(0, 0, 0),
+		BackgroundTransparency = 0.72,
+		Font = FONT,
+		TextSize = 14,
+		TextColor3 = Theme.Text,
+		PlaceholderColor3 = Theme.SubText,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ClearTextOnFocus = false,
+		ClipsDescendants = true,
+	}
+	for key, value in props do
+		merged[key] = value
+	end
+	return make("TextBox", merged, { corner(6), stroke(), padding(9, 0) })
+end
+
+function Section:AddInput(options: { [string]: any }): any
+	local _, header = self:_row(options, 172)
+	local box = textBox({
+		Name = "Box",
+		Text = "",
+		PlaceholderText = options.Placeholder or "",
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -14, 0.5, 0),
+		Size = UDim2.fromOffset(160, 26),
+		Parent = header,
+	})
+	local element
+	element = self:_element(options, options.Default or "", function(value)
+		local text = tostring(value)
+		if options.Numeric and text ~= "" and not tonumber(text) then
+			text = if element then element.Value else ""
+		end
+		box.Text = text
+		return text
+	end)
+	self._window:_connect(box.FocusLost, function()
+		if box.Text ~= element.Value then
+			element:Set(box.Text)
+		end
+	end)
+	return element
+end
+
+-- Callback runs each time the key is pressed; OnChanged runs when it is rebound.
+function Section:AddKeybind(options: { [string]: any }): any
+	local window = self._window
+	local _, header = self:_row(options, 112)
+	local keyLabel = label({
+		Name = "Key",
+		Font = FONT_MEDIUM,
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		BackgroundColor3 = Color3.new(0, 0, 0),
+		BackgroundTransparency = 0.72,
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -14, 0.5, 0),
+		Size = UDim2.fromOffset(100, 26),
+		Parent = header,
+	})
+	corner(6).Parent = keyLabel
+	stroke().Parent = keyLabel
+
+	local element = self:_element({ Flag = options.Flag }, options.Default, function(key)
+		keyLabel.Text = if key then key.Name else "None"
+		return key
+	end)
+	function element:_encode()
+		return if self.Value then self.Value.Name else ""
+	end
+	function element:_decode(raw)
+		self:Set(if raw == "" then nil else (Enum.KeyCode :: any)[raw])
+	end
+
+	local listening = false
+	window:_connect(header.Activated, function()
+		listening = true
+		window._capturing = true
+		keyLabel.Text = "Press a key"
+	end)
+	window:_connect(UserInputService.InputBegan, function(input, processed)
+		if listening then
+			if input.UserInputType == Enum.UserInputType.Keyboard then
+				listening = false
+				-- Released a moment later, so the same press can't also hide the window.
+				task.defer(function()
+					window._capturing = false
+				end)
+				local clear = input.KeyCode == Enum.KeyCode.Escape or input.KeyCode == Enum.KeyCode.Backspace
+				element:Set(if clear then nil else input.KeyCode)
+			end
+		elseif not processed and not window._capturing and element.Value and input.KeyCode == element.Value then
+			fire(options.Callback)
+		end
+	end)
+	return element
+end
+
+function Section:AddColorPicker(options: { [string]: any }): any
+	local window = self._window
+	local row, header = self:_row(options, 60)
+	local swatch = make("Frame", {
+		Name = "Swatch",
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -36, 0.5, 0),
+		Size = UDim2.fromOffset(30, 18),
+		Parent = header,
+	}, { corner(5), stroke(0.8) })
+	local body = self:_expandable(row, header, 134)
+
+	local function handle(): any
+		return make("Frame", {
+			Name = "Handle",
+			BackgroundColor3 = Color3.new(1, 1, 1),
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Size = UDim2.fromOffset(10, 10),
+			ZIndex = 5,
+		}, { corner(5), make("UIStroke", { Color = Color3.new(0, 0, 0), Transparency = 0.5 }) })
+	end
+	local fieldHandle, hueHandle = handle(), handle()
+	local field = make("TextButton", {
+		Name = "Field",
+		Text = "",
+		Position = UDim2.fromOffset(14, 0),
+		Size = UDim2.new(1, -150, 1, -14),
+		Parent = body,
+	}, {
+		corner(6),
+		make("Frame", { Name = "White", BackgroundColor3 = Color3.new(1, 1, 1), Size = UDim2.fromScale(1, 1) }, {
+			corner(6),
+			make("UIGradient", { Transparency = NumberSequence.new(0, 1) }),
+		}),
+		make("Frame", {
+			Name = "Black",
+			BackgroundColor3 = Color3.new(0, 0, 0),
+			Size = UDim2.fromScale(1, 1),
+			ZIndex = 2,
+		}, {
+			corner(6),
+			make("UIGradient", { Transparency = NumberSequence.new(1, 0), Rotation = 90 }),
+		}),
+		fieldHandle,
+	})
+	local rainbow = {}
+	for index = 0, 6 do
+		table.insert(rainbow, ColorSequenceKeypoint.new(index / 6, Color3.fromHSV(index / 6 % 1, 1, 1)))
+	end
+	local hueBar = make("TextButton", {
+		Name = "Hue",
+		Text = "",
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -14, 0, 4),
+		Size = UDim2.fromOffset(110, 12),
+		Parent = body,
+	}, { corner(6), make("UIGradient", { Color = ColorSequence.new(rainbow) }), hueHandle })
+	local hexBox = textBox({
+		Name = "Hex",
+		Text = "",
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -14, 0, 30),
+		Size = UDim2.fromOffset(110, 26),
+		Parent = body,
+	})
+
+	-- Kept apart from the colour: greys have no hue, and black has no saturation.
+	local hue, saturation, brightness = 0, 0, 1
+	local picking = false
+	local element = self:_element(options, options.Default or Color3.new(1, 1, 1), function(color)
+		assert(typeof(color) == "Color3", "Colour values must be a Color3")
+		if not picking then
+			local h, s, v = color:ToHSV()
+			hue = if s > 0 and v > 0 then h else hue
+			saturation = if v > 0 then s else saturation
+			brightness = v
+		end
+		swatch.BackgroundColor3 = color
+		field.BackgroundColor3 = Color3.fromHSV(hue, 1, 1)
+		fieldHandle.Position = UDim2.fromScale(saturation, 1 - brightness)
+		hueHandle.Position = UDim2.fromScale(hue, 0.5)
+		hexBox.Text = toHex(color)
+		return color
+	end)
+	function element:_encode()
+		return toHex(self.Value)
+	end
+	function element:_decode(raw)
+		self:Set(assert(fromHex(raw), "not a hex colour"))
+	end
+
+	local function pick()
+		picking = true
+		element:Set(Color3.fromHSV(hue, saturation, brightness))
+		picking = false
+	end
+	local function ratio(object: GuiObject, position: Vector3): (number, number)
+		local offset = Vector2.new(position.X, position.Y) - object.AbsolutePosition
+		return math.clamp(offset.X / object.AbsoluteSize.X, 0, 1), math.clamp(offset.Y / object.AbsoluteSize.Y, 0, 1)
+	end
+	local function lock()
+		self._page.ScrollingEnabled = false
+	end
+	local function unlock()
+		self._page.ScrollingEnabled = true
+	end
+	window:_bindDrag(field, function(position)
+		local x, y = ratio(field, position)
+		saturation, brightness = x, 1 - y
+		pick()
+	end, lock, unlock)
+	window:_bindDrag(hueBar, function(position)
+		hue = (ratio(hueBar, position))
+		pick()
+	end, lock, unlock)
+	window:_connect(hexBox.FocusLost, function()
+		local color = fromHex(hexBox.Text)
+		if color then
+			element:Set(color)
+		else
+			hexBox.Text = toHex(element.Value)
+		end
+	end)
+	return element
+end
+
+---------------------------------------------------------------------------
+-- Entry point
+---------------------------------------------------------------------------
+
+function Ather:CreateWindow(options: { [string]: any }?): any
+	local settings: { [string]: any } = options or {}
+	local size: Vector2 = settings.Size or Vector2.new(620, 420)
+	local acrylic = settings.Acrylic or "Glass"
+	local window = setmetatable({
+		Accent = settings.Accent or Theme.Accent,
+		Acrylic = "Off",
+		ToggleKey = settings.ToggleKey or Enum.KeyCode.RightShift,
+		Visible = false,
+		Flags = {},
+		_size = size,
+		_folder = settings.ConfigFolder or "Ather",
+		_onDestroy = settings.OnDestroy,
+		_tabs = {},
+		_connections = {},
+		_accentListeners = {},
+	}, Window) :: any
+	window:SetAcrylic(acrylic)
+
+	window._gui = make("ScreenGui", {
+		Name = "Ather",
+		IgnoreGuiInset = true,
+		ResetOnSpawn = false,
+		DisplayOrder = 100,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	})
+
+	local function topButton(name: string, offset: number, bars: { number }): any
+		local button = make("TextButton", {
+			Name = name,
+			Text = "",
+			BackgroundColor3 = Theme.Surface,
+			BackgroundTransparency = 1,
+			AnchorPoint = Vector2.new(1, 0.5),
+			Position = UDim2.new(1, offset, 0.5, 0),
+			Size = UDim2.fromOffset(28, 28),
+		}, { corner(7) })
+		for _, rotation in bars do
+			make("Frame", {
+				BackgroundColor3 = Theme.SubText,
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromScale(0.5, 0.5),
+				Size = UDim2.fromOffset(12, 2),
+				Rotation = rotation,
+				Parent = button,
+			}, { corner(1) })
+		end
+		window:_connect(button.MouseEnter, function()
+			tween(button, FAST, { BackgroundTransparency = 0.9 })
+		end)
+		window:_connect(button.MouseLeave, function()
+			tween(button, FAST, { BackgroundTransparency = 1 })
+		end)
+		return button
+	end
+	local hideButton = topButton("Hide", -46, { 0 })
+	local closeButton = topButton("Close", -14, { 45, -45 })
+
+	local topbar = make("Frame", {
+		Name = "Topbar",
+		BackgroundTransparency = 1,
+		Active = true,
+		Size = UDim2.new(1, 0, 0, 52),
+		ZIndex = 2,
+	}, {
+		label({
+			Name = "Title",
+			Text = settings.Title or "Ather",
+			Font = FONT_BOLD,
+			TextSize = 17,
+			Position = UDim2.fromOffset(20, 0),
+			Size = UDim2.new(0, 148, 1, 0),
+		}),
+		label({
+			Name = "Subtitle",
+			Text = settings.Subtitle or "",
+			TextColor3 = Theme.SubText,
+			Position = UDim2.fromOffset(176, 0),
+			Size = UDim2.new(1, -270, 1, 0),
+		}),
+		hideButton,
+		closeButton,
+	})
+
+	window._sidebar = make("ScrollingFrame", {
+		Name = "Sidebar",
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 52),
+		Size = UDim2.new(0, 148, 1, -66),
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		ScrollBarThickness = 0,
+		ZIndex = 2,
+	}, { list(4) })
+	window._pages = make("Frame", {
+		Name = "Pages",
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(175, 52),
+		Size = UDim2.new(1, -183, 1, -53),
+		ZIndex = 2,
+	})
+	window._scale = make("UIScale", {})
+	window._root = make("Frame", {
+		Name = "Window",
+		BackgroundColor3 = Theme.Tint,
+		BackgroundTransparency = Theme.TintTransparency,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(size.X, size.Y),
+		Active = true,
+		Visible = false,
+		Parent = window._gui,
+	}, {
+		corner(Theme.Corner),
+		stroke(0.82),
+		make("UIShadow", {
+			Color = Color3.new(0, 0, 0),
+			Transparency = 0.45,
+			BlurRadius = UDim.new(0, 36),
+			Offset = UDim2.fromOffset(0, 12),
+			-- Otherwise the shadow would darken the clear body too.
+			ShowBehindParent = false,
+		}),
+		window._scale,
+		-- Light falling across the top-left of the glass.
+		make("Frame", {
+			Name = "Sheen",
+			BackgroundColor3 = Color3.new(1, 1, 1),
+			Size = UDim2.fromScale(1, 1),
+		}, {
+			corner(Theme.Corner),
+			make("UIGradient", { Rotation = 55, Transparency = NumberSequence.new(0.9, 1) }),
+		}),
+		make("Frame", {
+			Name = "Divider",
+			BackgroundColor3 = Theme.Line,
+			BackgroundTransparency = 0.92,
+			Position = UDim2.fromOffset(167, 52),
+			Size = UDim2.new(0, 1, 1, -66),
+			ZIndex = 2,
+		}),
+		topbar,
+		window._sidebar,
+		window._pages,
+	})
+
+	window._notifications = make("Frame", {
+		Name = "Notifications",
+		BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(1, 1),
+		Position = UDim2.new(1, -20, 1, -20),
+		Size = UDim2.new(0, 280, 1, -40),
+		ZIndex = 10,
+		Parent = window._gui,
+	}, {
+		make("UIListLayout", {
+			Padding = UDim.new(0, 8),
+			SortOrder = Enum.SortOrder.LayoutOrder,
+			VerticalAlignment = Enum.VerticalAlignment.Bottom,
+		}),
+	})
+
+	-- Phones have no toggle key, so they get a small button while the window is hidden.
+	if UserInputService.TouchEnabled then
+		window._reopen = make("TextButton", {
+			Name = "Reopen",
+			Text = settings.Title or "Ather",
+			Font = FONT_BOLD,
+			TextSize = 14,
+			TextColor3 = Theme.Text,
+			BackgroundColor3 = Theme.Popup,
+			BackgroundTransparency = 0.2,
+			AnchorPoint = Vector2.new(0.5, 0),
+			Position = UDim2.new(0.5, 0, 0, 12),
+			Size = UDim2.fromOffset(120, 34),
+			Visible = false,
+			Parent = window._gui,
+		}, { corner(17), stroke() })
+		window:_connect(window._reopen.Activated, function()
+			window:SetVisible(true)
+		end)
+	end
+
+	local dragFrom, positionFrom = Vector3.zero, UDim2.new()
+	window:_bindDrag(topbar, function(position)
+		local delta = position - dragFrom
+		local bounds = window._gui.AbsoluteSize / 2
+		-- The centre stays on screen, so the window can't be lost.
+		window._root.Position = UDim2.new(
+			0.5,
+			math.clamp(positionFrom.X.Offset + delta.X, -bounds.X, bounds.X),
+			0.5,
+			math.clamp(positionFrom.Y.Offset + delta.Y, -bounds.Y, bounds.Y)
+		)
+	end, function(position)
+		dragFrom, positionFrom = position, window._root.Position
+	end)
+
+	window:_connect(hideButton.Activated, function()
+		window:SetVisible(false)
+	end)
+	window:_connect(closeButton.Activated, function()
+		window:Destroy()
+	end)
+	window:_connect(UserInputService.InputBegan, function(input, processed)
+		if not processed and not window._capturing and input.KeyCode == window.ToggleKey then
+			window:Toggle()
+		end
+	end)
+	window:_connect(window._gui:GetPropertyChangedSignal("AbsoluteSize"), function()
+		window._scale.Scale = window:_fitScale()
+	end)
+
+	window._gui.Parent = settings.Parent or resolveParent()
+	window:SetVisible(true)
+	return window
+end
+
+return Ather
