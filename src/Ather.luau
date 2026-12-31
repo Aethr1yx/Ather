@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-	Ather: a dark, clear acrylic UI library for Roblox.
+	Ather: a dark purple, clear acrylic UI library for Roblox.
 	Usage and the full API are in README.md.
 ]]
 
@@ -13,20 +13,20 @@ local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 
-local Ather = { Version = "0.2.0" }
+local Ather = { Version = "0.3.0" }
 
 local Theme = {
-	Accent = Color3.fromRGB(122, 162, 255),
-	Tint = Color3.fromRGB(11, 12, 16),
-	TintTransparency = 0.32,
-	Surface = Color3.fromRGB(255, 255, 255),
+	Accent = Color3.fromRGB(139, 92, 246),
+	Tint = Color3.fromRGB(32, 10, 66),
+	TintTransparency = 0.25,
+	Surface = Color3.fromRGB(206, 184, 255),
 	SurfaceTransparency = 0.955,
 	SurfaceHover = 0.925,
-	Line = Color3.fromRGB(255, 255, 255),
+	Line = Color3.fromRGB(206, 184, 255),
 	LineTransparency = 0.88,
-	Text = Color3.fromRGB(240, 242, 247),
-	SubText = Color3.fromRGB(168, 173, 186),
-	Popup = Color3.fromRGB(16, 17, 22),
+	Text = Color3.fromRGB(243, 240, 250),
+	SubText = Color3.fromRGB(178, 168, 198),
+	Popup = Color3.fromRGB(28, 13, 54),
 	Success = Color3.fromRGB(94, 214, 146),
 	Warning = Color3.fromRGB(245, 190, 88),
 	Error = Color3.fromRGB(245, 108, 108),
@@ -334,7 +334,7 @@ local function createSurface(props: { [string]: any }, children: { Instance }): 
 		-- Light falling across the top-left of the glass.
 		make("Frame", {
 			Name = "Sheen",
-			BackgroundColor3 = Color3.new(1, 1, 1),
+			BackgroundColor3 = Theme.Line,
 			Size = UDim2.fromScale(1, 1),
 		}, {
 			corner(Theme.Corner),

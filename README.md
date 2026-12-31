@@ -1,6 +1,6 @@
 # Ather
 
-A dark, clear acrylic UI library for Roblox, in one file: [`src/Ather.luau`](src/Ather.luau).
+A dark purple, clear acrylic UI library for Roblox, in one file: [`src/Ather.luau`](src/Ather.luau).
 
 ![Preview](docs/preview.png)
 
@@ -38,7 +38,7 @@ Toggle:Set(true)
 | `Title`, `Subtitle` | `"Ather"`, none | |
 | `Size` | `Vector2.new(620, 420)` | Shrinks to fit small screens |
 | `ToggleKey` | `RightShift` | Shows and hides the window. Touch devices get a button |
-| `Accent` | soft blue | |
+| `Accent` | purple | Set by your script. The menu gives players no way to change it |
 | `Acrylic` | `"Glass"` | See below |
 | `ConfigFolder` | `"Ather"` | |
 | `Parent` | `gethui()`, else `PlayerGui` | |

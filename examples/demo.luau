@@ -52,14 +52,6 @@ Player:AddKeybind({
 })
 
 local Look = Settings:AddSection("Appearance")
-Look:AddColorPicker({
-	Title = "Accent",
-	Default = Window.Accent,
-	Flag = "Accent",
-	Callback = function(color)
-		Window:SetAccent(color)
-	end,
-})
 Look:AddDropdown({
 	Title = "Acrylic",
 	Description = "Native needs Roblox's UIBlur",
